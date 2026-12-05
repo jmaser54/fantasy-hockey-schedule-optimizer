@@ -1,0 +1,68 @@
+name: Sync snapshot (dry run)
+
+# DRY RUN ONLY. Retrieves the latest complete data snapshot from the Testing repository
+# (data/release.json + public/data/**), validates it with the snapshot consumer in
+# snapshot-sync/, and reports whether it would be accepted. It never commits and never
+# changes Live's data; the existing "Refresh NHL data" workflow stays the only writer.
+# The cutover (a separate, explicit step) turns the dry run off and removes the old refresh.
+
+on:
+  schedule:
+    # Four times a day (UTC), offset from "Refresh NHL data" (17 past) so the two never start together.
+    # Runs on the default branch.
+    - cron: '47 2,8,14,20 * * *'
+  workflow_dispatch:
+  push:
+    # Runs once when this workflow itself changes, so a change is proven without waiting for a slot.
+    paths:
+      - '.github/workflows/sync-snapshot.yml'
+
+permissions:
+  contents: write   # reserved for the cutover; nothing in this dry run commits or pushes
+
+concurrency:
+  group: sync-snapshot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # The default branch, whatever it is called: scheduled runs always use it.
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Fetch the latest Testing snapshot
+        uses: actions/checkout@v4
+        with:
+          repository: jmaser54/fantasy-hockey-schedule-optimizer-testing
+          path: .snapshot-source
+          fetch-depth: 1
+          sparse-checkout: |
+            data/release.json
+            public/data
+          sparse-checkout-cone-mode: false
+      - name: Build a scratch destination (validator + a copy of Live's current data)
+        run: |
+          mkdir -p "$RUNNER_TEMP/dest/data"
+          cp -r snapshot-sync/. "$RUNNER_TEMP/dest/"
+          cp -r public "$RUNNER_TEMP/dest/"
+          [ -f data/release.json ] && cp data/release.json "$RUNNER_TEMP/dest/data/" || true
+          echo "source_commit=$(git -C .snapshot-source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        id: prep
+      - name: Validate the snapshot (dry run)
+        env:
+          SOURCE_DIR: .snapshot-source
+          DEST_DIR: ${{ runner.temp }}/dest
+          DRY_RUN: '1'
+          APPROVED_PIPELINE_REVISION: ${{ vars.APPROVED_PIPELINE_REVISION }}
+          LIVE_DATA_PIN: ${{ vars.LIVE_DATA_PIN }}
+        run: |
+          echo "Testing commit: ${{ steps.prep.outputs.source_commit }}" >> "$GITHUB_STEP_SUMMARY"
+          node --experimental-strip-types --no-warnings snapshot-sync/scripts/sync-snapshot.ts
+      - name: Confirm Live's checkout is untouched
+        run: |
+          git status --porcelain --untracked-files=all -- . ':!.snapshot-source' | tee /tmp/dirty
+          [ ! -s /tmp/dirty ] || { echo "::error::The dry run changed Live's files"; exit 1; }
