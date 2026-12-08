@@ -4,7 +4,10 @@ import { toLineupPlayers, validateRoster } from '../domain/roster.ts';
 import { DEFAULT_LEAGUE, DEFAULT_PERIODS, isLeagueComplete, validateLeague } from '../domain/league.ts';
 import { player as lp, sched, slots } from '../domain/testUtils.ts';
 import type { LeagueConfig, Player } from '../domain/types.ts';
-import { STORAGE_KEY, deserialize, initialState, proposedRoster, reducer, serialize, setupNeeds, storageKeyFor, type AppState } from './appState.ts';
+import { DEFAULT_SCORING } from '../domain/scoring.ts';
+import { STORAGE_KEY, customInsightsReady, deserialize, initialState, proposedRoster, reducer, serialize, setupNeeds, storageKeyFor, type AppState } from './appState.ts';
+
+const CONFIRMED = { ...DEFAULT_SCORING, confirmed: true };
 
 const P = (id: string, team: string, positions: Player['positions'] = ['C']): Player => ({ id, name: id, team, positions, eligibilitySource: 'nhl' });
 
@@ -283,9 +286,12 @@ describe('new-user league setup and completion marks (2026-11-26)', () => {
     expect(state.league).toEqual(saved.league);
     expect(state.periods).toEqual(saved.periods);
     expect(state.roster).toEqual(saved.roster);
-    expect(setupNeeds(state)).toEqual({ league: false, roster: false });
+    // Saved before scoring categories existed: preselected, unconfirmed, so League Settings is marked.
+    expect(state.scoring).toEqual(DEFAULT_SCORING);
+    expect(setupNeeds(state)).toEqual({ league: true, roster: false });
+    expect(setupNeeds({ ...state, scoring: CONFIRMED })).toEqual({ league: false, roster: false });
     // A save made before this change (standard defaults) stays the standard defaults.
-    const old = deserialize(JSON.stringify({ league: DEFAULT_LEAGUE, roster: [] })).state;
+    const old = deserialize(JSON.stringify({ league: DEFAULT_LEAGUE, roster: [], scoring: CONFIRMED })).state;
     expect(old.league).toEqual(DEFAULT_LEAGUE);
     expect(setupNeeds(old)).toEqual({ league: false, roster: true });
   });
@@ -297,7 +303,7 @@ describe('new-user league setup and completion marks (2026-11-26)', () => {
   });
 
   it('the two marks clear independently, only by completing their own section', () => {
-    let s = initialState();
+    let s = reducer(initialState(), { type: 'setScoring', scoring: CONFIRMED });
     expect(setupNeeds(s)).toEqual({ league: true, roster: true });
     s = reducer(s, { type: 'addPlayers', ids: ['a'] });
     expect(setupNeeds(s)).toEqual({ league: true, roster: false });
@@ -307,7 +313,7 @@ describe('new-user league setup and completion marks (2026-11-26)', () => {
     s = reducer(s, { type: 'setLeague', league: DEFAULT_LEAGUE });
     expect(setupNeeds(s)).toEqual({ league: false, roster: false });
     // League first, roster still marked.
-    let t = reducer(initialState(), { type: 'setLeague', league: DEFAULT_LEAGUE });
+    let t = reducer(reducer(initialState(), { type: 'setScoring', scoring: CONFIRMED }), { type: 'setLeague', league: DEFAULT_LEAGUE });
     expect(setupNeeds(t)).toEqual({ league: false, roster: true });
     t = reducer(t, { type: 'addPlayers', ids: ['a'] });
     t = reducer(t, { type: 'clearRoster' });
@@ -315,9 +321,108 @@ describe('new-user league setup and completion marks (2026-11-26)', () => {
     expect(complete(t.league)).toBe(true);
   });
 
+  it('scoring categories: preselected, confirmed only by saving, and required for Custom Insights', () => {
+    const s = initialState();
+    expect(s.scoring.confirmed).toBe(false);
+    expect(s.scoring.skater).toContain('shp');
+    let ready = reducer(reducer(s, { type: 'setLeague', league: DEFAULT_LEAGUE }), { type: 'addPlayers', ids: ['a'] });
+    expect(customInsightsReady(ready)).toBe(false); // categories not confirmed
+    ready = reducer(ready, { type: 'setScoring', scoring: { ...CONFIRMED, skater: ['g', 'hit'] } });
+    expect(customInsightsReady(ready)).toBe(true);
+    expect(customInsightsReady(reducer(ready, { type: 'clearRoster' }))).toBe(false);
+    // Round trip, and tolerant loading of odd saved values.
+    expect(deserialize(serialize(ready)).state.scoring).toEqual({ skater: ['g', 'hit'], goalie: DEFAULT_SCORING.goalie, confirmed: true });
+    expect(deserialize(JSON.stringify({ scoring: { skater: [], goalie: [], confirmed: true } })).state.scoring.confirmed).toBe(false);
+    expect(deserialize(JSON.stringify({ scoring: 'x' })).state.scoring).toEqual(DEFAULT_SCORING);
+    expect(deserialize(JSON.stringify({ scoring: { skater: ['g', 'nope'], goalie: [], confirmed: true } })).state.scoring).toEqual({ skater: ['g'], goalie: [], confirmed: false });
+  });
+
   it('an incomplete league yields no lineup seats and no roster-limit warnings', () => {
     const s = initialState();
     expect(expandSeats(s.league.slots)).toEqual([]);
     expect(validateRoster([{ playerId: 'a', onIr: false }, { playerId: 'b', onIr: true }], new Map([['a', P('a', 'TOR')], ['b', P('b', 'TOR')]]), s.league)).toEqual([]);
+  });
+});
+
+describe('default scoring categories (2026-11-30)', () => {
+  const OLD = { skater: ['g', 'a', 'pts', 'ppp', 'shp', 'stp', 'def', 'sog', 'hit', 'blk', 'pim', 'pm', 'fow', 'atoi'], goalie: ['w', 'sv', 'svpct', 'gaa', 'so'] };
+  it('a genuinely new user starts with the recommended 7 skater and 4 goalie categories, unconfirmed', () => {
+    const s = initialState();
+    expect(s.scoring).toEqual({ skater: ['g', 'a', 'ppp', 'shp', 'sog', 'hit', 'blk'], goalie: ['w', 'svpct', 'gaa', 'so'], confirmed: false });
+    expect(deserialize(null).state.scoring).toEqual(s.scoring);
+  });
+  it('categories already saved are kept exactly, confirmed or not (the old 14/5 selection included)', () => {
+    for (const confirmed of [true, false]) {
+      const { state } = deserialize(JSON.stringify({ league: DEFAULT_LEAGUE, roster: [], scoring: { ...OLD, confirmed } }));
+      expect(state.scoring).toEqual({ ...OLD, confirmed });
+    }
+    const custom = { skater: ['g', 'pm'], goalie: ['w'], confirmed: true };
+    expect(deserialize(JSON.stringify({ scoring: custom })).state.scoring).toEqual(custom);
+  });
+  it('customizing and saving still works and round-trips, without touching the league or rounds', () => {
+    const s = initialState();
+    const next = reducer(s, { type: 'setScoring', scoring: { skater: ['g', 'a', 'hit'], goalie: ['w', 'so'], confirmed: true } });
+    expect(next.league).toEqual(s.league);
+    expect(next.periods).toEqual(s.periods);
+    expect(deserialize(serialize(next)).state.scoring).toEqual({ skater: ['g', 'a', 'hit'], goalie: ['w', 'so'], confirmed: true });
+  });
+});
+
+describe('playoff dates review (2026-12-01)', () => {
+  it('a new user has the default dates, unreviewed; that is a prompt, not a missing setting', () => {
+    const s = initialState();
+    expect(s.periods).toEqual(DEFAULT_PERIODS);
+    expect(s.periodsReviewed).toBe(false);
+    const done = { ...s, league: structuredClone(DEFAULT_LEAGUE), scoring: { ...DEFAULT_SCORING, confirmed: true }, roster: [{ playerId: 'x', onIr: false }] };
+    expect(setupNeeds(done)).toEqual({ league: false, roster: false }); // unreviewed dates never set the amber mark
+  });
+  it('saving the playoff rounds (League Settings Save) confirms them, whether or not the dates changed', () => {
+    const s = reducer(initialState(), { type: 'setPeriods', periods: structuredClone(DEFAULT_PERIODS) });
+    expect(s.periodsReviewed).toBe(true);
+    expect(s.periods).toEqual(DEFAULT_PERIODS); // the defaults are kept, never blanked
+    expect(deserialize(serialize(s)).state.periodsReviewed).toBe(true);
+    expect(deserialize(serialize(initialState())).state.periodsReviewed).toBe(false);
+  });
+  it('existing saves: reviewed only by an explicit confirmation or by dates that differ from the defaults, never inferred from other settings', () => {
+    const base = { league: DEFAULT_LEAGUE, roster: [{ playerId: 'x', onIr: false }], periods: DEFAULT_PERIODS };
+    const reviewed = (o: object) => deserialize(JSON.stringify({ ...base, ...o })).state.periodsReviewed;
+    const custom = [{ id: 'p', name: 'W', start: '2027-03-01', end: '2027-03-07' }];
+    // Confirmed categories, a saved league and a roster say nothing about the dates: the prompt shows.
+    expect(reviewed({ scoring: { ...DEFAULT_SCORING, confirmed: true } })).toBe(false);
+    expect(reviewed({ scoring: { ...DEFAULT_SCORING, confirmed: true }, periodsReviewed: false })).toBe(false);
+    expect(reviewed({ scoring: DEFAULT_SCORING })).toBe(false);
+    expect(deserialize(JSON.stringify({ ...base })).state.periodsReviewed).toBe(false); // no scoring saved at all
+    // Dates that differ from the defaults are already customized, with or without the flag.
+    expect(reviewed({ scoring: { ...DEFAULT_SCORING, confirmed: true }, periods: custom })).toBe(true);
+    expect(reviewed({ scoring: DEFAULT_SCORING, periods: custom, periodsReviewed: false })).toBe(true);
+    // An explicit confirmation, even with the default dates, stays.
+    expect(reviewed({ scoring: DEFAULT_SCORING, periodsReviewed: true })).toBe(true);
+    // The explicit confirmation is made by saving League Settings, and survives a reload.
+    const saved = reducer(deserialize(JSON.stringify({ ...base, scoring: { ...DEFAULT_SCORING, confirmed: true } })).state, { type: 'setPeriods', periods: structuredClone(DEFAULT_PERIODS) });
+    expect(saved.periodsReviewed).toBe(true);
+    expect(deserialize(serialize(saved)).state.periodsReviewed).toBe(true);
+  });
+});
+
+describe('league eligibility overrides persistence (2026-12-02)', () => {
+  it('existing saves without overrides load with none', () => {
+    expect(deserialize(JSON.stringify({ version: 1 })).state.eligibility).toEqual({});
+    expect(initialState().eligibility).toEqual({});
+  });
+  it('overrides survive a save and reload, and a malformed block falls back without touching the rest', () => {
+    const st = reducer(initialState(), { type: 'setEligibility', eligibility: { 'nhl-8479314': ['LW', 'RW'] } });
+    expect(deserialize(serialize(st)).state.eligibility).toEqual({ 'nhl-8479314': ['LW', 'RW'] });
+    const bad = JSON.parse(serialize(st));
+    bad.eligibility = { 'nhl-1': ['G', 'C'], 'nhl-2': [], 'nhl-3': ['RW'], x: 'nope' };
+    const loaded = deserialize(JSON.stringify(bad));
+    expect(loaded.state.eligibility).toEqual({ 'nhl-3': ['RW'] });
+    bad.eligibility = 'garbage';
+    expect(deserialize(JSON.stringify(bad)).state.eligibility).toEqual({});
+  });
+  it('is independent of the roster, lineups and clearing the roster', () => {
+    let st = reducer(initialState(), { type: 'setEligibility', eligibility: { 'nhl-1': ['C'] } });
+    st = reducer(st, { type: 'addPlayers', ids: ['nhl-1'] });
+    st = reducer(st, { type: 'clearRoster' });
+    expect(st.eligibility).toEqual({ 'nhl-1': ['C'] });
   });
 });

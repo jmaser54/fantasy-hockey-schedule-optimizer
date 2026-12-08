@@ -1,11 +1,15 @@
+import { PlayerName } from './PlayerCard.tsx';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { formatRange } from '../domain/dates.ts';
 import { playerGames } from '../domain/schedule.ts';
 import { extractRosterNames, type MatchResult } from '../domain/rosterImport.ts';
 import { describeIssue, effectivePositions, validateRoster } from '../domain/roster.ts';
 import type { Player, Position, RosterEntry } from '../domain/types.ts';
 import { useApp } from './context.ts';
-import { PlayerSearch, PosBadges, PosToggles, PreferredToggle, usePlayerIndex } from './common.tsx';
+import { PlayerSearch, PosToggles, PreferredToggle, usePlayerIndex } from './common.tsx';
+import { ROSTER_RATER_COLUMNS } from './evaluatorFormat.ts';
+import { formatRating, formatRostered, raterNotes, usePlayerRater } from './usePlayerRater.ts';
 
 interface ReviewLine {
   raw: string;
@@ -101,18 +105,12 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
   return (
     <div className="stack">
       <section className="panel">
-        <div className="panel-head">
+        {/* One header row (2026-12-01; the action row used to sit under the title, a row of its own): the title, then Add Players (while the tools are
+            folded) and Clear Roster, which stays visible whether the tools are open or folded (it only shows when the roster has players), then View Lineup.
+            On phones the actions wrap onto a second line of the same header. */}
+        <div className={`panel-head roster-head${showEntry || issues.length > 0 ? '' : ' solo'}`}>
           <h2>Roster</h2>
           {/* No counts or league summary here (owner requests 2026-11-26); the Roster tab shows the player count. */}
-          {state.roster.length > 0 && (
-            <button className="btn small" onClick={onGoLineup}>
-              View Lineup →
-            </button>
-          )}
-        </div>
-        <div className="panel-body stack roster-body">
-          {/* Action row (2026-11-26): Add Players (while the tools are folded) and Clear Roster to its right, which
-              stays visible whether the tools are open or folded (it only shows when the roster has players). */}
           {(!showEntry || state.roster.length > 0) && (
             <div className="roster-actions">
               {!showEntry && (
@@ -123,6 +121,14 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
               <ClearRosterButton />
             </div>
           )}
+          {state.roster.length > 0 && (
+            <button className="btn small roster-lineup-btn" onClick={onGoLineup}>
+              View Lineup →
+            </button>
+          )}
+        </div>
+        {(showEntry || issues.length > 0) && (
+        <div className="panel-body stack roster-body">
           {showEntry && (
             <>
             {/* The switcher with, once the roster has players, a collapse chevron at its right (replaced Done, 2026-11-26). */}
@@ -185,6 +191,7 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
             </div>
           )}
         </div>
+        )}
       </section>
 
       {state.roster.length === 0 ? (
@@ -310,6 +317,10 @@ function ImageBox({ onImport }: { onImport: (text: string) => ImportOutcome }) {
           {reading ? `Reading ${reading} screenshot${reading === 1 ? '' : 's'}…` : 'Add Players'}
         </button>
       </div>
+      {/* Visible without hovering (2026-11-30), so touch users see it too. Copy only: screenshot processing is unchanged. */}
+      <p className="small muted" style={{ margin: 0 }}>
+        Screenshots are read on your device and never uploaded.
+      </p>
     </div>
   );
 }
@@ -477,6 +488,7 @@ function CustomPlayerForm(props: { initialName: string; initialTeam?: string; te
 
 function RosterTable() {
   const { state, dispatch, resolve, weekWindow: week, data, teams } = useApp();
+  const rater = usePlayerRater();
   const rows = state.roster.map((e) => ({ e, p: resolve(e.playerId) }));
   const order = (r: { e: RosterEntry; p?: Player }) => (r.e.onIr ? 2 : r.p && effectivePositions(r.e, r.p).every((x) => x === 'G') ? 1 : 0);
   rows.sort((a, b) => order(a) - order(b));
@@ -490,11 +502,17 @@ function RosterTable() {
             <tr>
               <th>Player</th>
               <th>Team</th>
-              <th title="Fantasy positions this player can fill">Eligible</th>
-              <th className="n" title={`NHL games next week (${formatRange(week.start, week.end)})`}>
+              <th className="r-elig-h" title="Fantasy positions this player can fill">Eligible</th>
+              <th className="r-status-h">Status</th>
+              <th className="n r-games-h" title={`NHL games next week (${formatRange(week.start, week.end)})`}>
                 Games next week
               </th>
-              <th>Status</th>
+              {/* Player Rater (2026-11-29), with your League Settings categories; on phones one line under each player. */}
+              {ROSTER_RATER_COLUMNS.map((c) => (
+                <th key={c.key} className="n r-pr" title={c.key === 'rost' ? c.title : `${c.title} (your League Settings categories)`}>
+                  {c.short}
+                </th>
+              ))}
               <th />
             </tr>
           </thead>
@@ -503,7 +521,7 @@ function RosterTable() {
               if (!p) {
                 return (
                   <tr key={e.playerId} className="missing">
-                    <td colSpan={5}>
+                    <td colSpan={5 + ROSTER_RATER_COLUMNS.length}>
                       <span className="badge bad">Missing from Player Data</span> <span className="muted small">{e.playerId}</span>
                     </td>
                     <td>
@@ -519,7 +537,7 @@ function RosterTable() {
               return (
                 <tr key={e.playerId}>
                   <td className="r-name">
-                    <PreferredToggle id={e.playerId} name={p.name} preferred={!!e.preferred} /> {p.name}
+                    <PreferredToggle id={e.playerId} name={p.name} preferred={!!e.preferred} /> <PlayerName nhlId={p.nhlId} name={p.name} />
                     {p.stints && p.stints.length > 1 && (
                       <span className="badge" title={p.stints.map((s) => `${s.team}${s.from ? ` from ${s.from}` : ''}${s.to ? ` to ${s.to}` : ''}`).join('; ')}>
                         Traded
@@ -543,7 +561,6 @@ function RosterTable() {
                       </span>
                     ) : null}
                   </td>
-                  <td className="n r-games">{games}</td>
                   <td className="r-status">
                     <select
                       value={e.onIr ? 'ir' : 'active'}
@@ -554,6 +571,33 @@ function RosterTable() {
                       <option value="ir">IR</option>
                     </select>
                   </td>
+                  <td className="n r-games">{games}</td>
+                  {(() => {
+                    const v = rater.of(p.nhlId);
+                    const vals = [v?.pr7, v?.pr15, v?.pr30, v?.pr].map((x) => (rater.ready ? formatRating(x) : '…'));
+                    const rost = rater.ready ? formatRostered(rater.rostered(p.nhlId)) : '…';
+                    return (
+                      <>
+                        {vals.map((x, i) => (
+                          <td key={i} className="n r-pr">
+                            {x}
+                          </td>
+                        ))}
+                        <td className="n r-pr">{rost}</td>
+                        <td className="r-rater">
+                          {ROSTER_RATER_COLUMNS.slice(0, 4).map((c, i) => (
+                            <span key={c.key}>
+                              <b className="muted r-lbl">{c.short}</b> {vals[i]}
+                            </span>
+                          ))}
+                          <span>
+                            <b className="muted r-lbl">ROST</b> {rost}
+                            {/^\d/.test(rost) ? '%' : ''}
+                          </span>
+                        </td>
+                      </>
+                    );
+                  })()}
                   <td className="r-remove">
                     <button className="icon-btn" onClick={() => dispatch({ type: 'removePlayer', id: e.playerId })} aria-label={`Remove ${p.name}`} title="Remove">
                       ✕
@@ -566,7 +610,12 @@ function RosterTable() {
         </table>
       </div>
       <div className="panel-body small muted" style={{ borderTop: '1px solid var(--border)' }}>
-        <PosBadges positions={['C', 'LW', 'RW', 'D', 'G']} /> toggles change eligibility for your league. ★ Starred players get priority in automatically optimized lineups. Manual lineup changes take precedence. IR players don’t count toward the roster limit and never play.
+        {raterNotes(rater.ratings).map((n) => (
+          <span key={n} className="rater-note">
+            {n}{' '}
+          </span>
+        ))}
+        ★ Starred players get priority in automatically optimized lineups. Manual lineup changes take precedence. IR players don’t count toward the roster limit.
       </div>
     </section>
   );
@@ -580,20 +629,88 @@ function RosterTable() {
  */
 function ClearRosterButton() {
   const { state, dispatch, toast } = useApp();
+  const [asking, setAsking] = useState(false);
+  const btn = useRef<HTMLButtonElement>(null);
   if (state.roster.length === 0) return null;
   return (
-    <button
-      type="button"
-      className="clear-roster-btn"
-      onClick={() => {
-        if (confirm(`Remove all ${state.roster.length} players from your roster? This can’t be undone. Your league settings are kept.`)) {
-          dispatch({ type: 'clearRoster' });
-          toast('Roster cleared');
-        }
-      }}
-    >
-      Clear Roster
-    </button>
+    <>
+      <button type="button" className="clear-roster-btn" ref={btn} onClick={() => setAsking(true)}>
+        Clear Roster
+      </button>
+      {/* Rendered in the body, outside the roster header, so the header's own styles (the phone header hides its h2) don't reach the dialog. */}
+      {asking && createPortal(
+        <ConfirmClearDialog
+          count={state.roster.length}
+          onCancel={() => {
+            setAsking(false);
+            btn.current?.focus({ preventScroll: true });
+          }}
+          onConfirm={() => {
+            setAsking(false);
+            dispatch({ type: 'clearRoster' });
+            toast('Roster cleared');
+          }}
+        />,
+        document.body,
+      )}
+    </>
+  );
+}
+
+/** The confirmation wording of Clear Roster (unchanged from the former native confirm()). */
+export const clearRosterMessage = (count: number) => `Remove all ${count} players from your roster? This can’t be undone. Your league settings are kept.`;
+
+/**
+ * In-app confirmation for Clear Roster (replaces the native confirm(), which some desktop browsers suppress or auto-cancel, leaving the button doing nothing).
+ * An alertdialog: Cancel has the initial focus, Escape / Cancel / the backdrop cancel, Tab stays inside the two buttons.
+ */
+export function ConfirmClearDialog({ count, onCancel, onConfirm }: { count: number; onCancel: () => void; onConfirm: () => void }) {
+  const cancelBtn = useRef<HTMLButtonElement>(null);
+  const confirmBtn = useRef<HTMLButtonElement>(null);
+  const cancel = useRef(onCancel);
+  cancel.current = onCancel; // a re-render of the parent must not re-run the effect (it would move the focus back to Cancel)
+  useEffect(() => {
+    cancelBtn.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancel.current();
+      } else if (e.key === 'Tab') {
+        const a = cancelBtn.current, b = confirmBtn.current;
+        if (!a || !b) return;
+        const next = e.shiftKey ? (document.activeElement === a ? b : a) : document.activeElement === b ? a : b;
+        e.preventDefault();
+        next.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+  return (
+    <div className="backdrop confirm-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
+      <div className="panel modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="clear-roster-title" aria-describedby="clear-roster-msg">
+        <div className="confirm-body">
+          <span className="confirm-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6" />
+            </svg>
+          </span>
+          <div className="confirm-text">
+            <h2 id="clear-roster-title" className="confirm-title">Clear Roster</h2>
+            <p id="clear-roster-msg" className="confirm-msg">{clearRosterMessage(count)}</p>
+          </div>
+        </div>
+        <div className="confirm-actions">
+          <button type="button" className="btn" ref={cancelBtn} onClick={onCancel}>
+            Cancel
+          </button>
+          <button type="button" className="btn danger" ref={confirmBtn} onClick={onConfirm}>
+            Remove all
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 

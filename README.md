@@ -21,7 +21,7 @@ npm run build
 
 ## Data
 
-`public/data/schedule.json` and `public/data/players.json` are snapshots built by `npm run data:refresh` (NHL web API, plus ESPN fantasy eligibility). The GitHub Actions workflow `refresh-data.yml` runs the refresh daily, validates it, and commits it. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for sources, validation, assumptions, and status.
+`public/data/schedule.json` and `public/data/players.json` are part of a complete data snapshot built and validated by the Testing repository (NHL web API, plus ESPN fantasy eligibility). The GitHub Actions workflow `sync-snapshot.yml` validates each new snapshot, applies it to this repository as one commit and redeploys the site. See [IMPLEMENTATION.md](IMPLEMENTATION.md) for sources, validation, assumptions, and status.
 
 ## Deploy
 

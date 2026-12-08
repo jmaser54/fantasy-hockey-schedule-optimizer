@@ -1,6 +1,9 @@
 import { isValidISODate } from '../domain/dates.ts';
 import { DEFAULT_LEAGUE, DEFAULT_PERIODS, NEW_USER_LEAGUE, isLeagueComplete, validateLeague } from '../domain/league.ts';
+import { loadEligibility, type EligibilityOverrides } from '../domain/eligibility.ts';
 import { isEmptyOverride, type DayOverride } from '../domain/optimizer.ts';
+import { DEFAULT_SCORING, isScoringComplete, loadScoring, type ScoringSettings } from '../domain/scoring.ts';
+import { leagueGaps, type SetupGap } from '../domain/setupGaps.ts';
 import { POSITIONS, type ISODate, type LeagueConfig, type Period, type Player, type Position, type RosterEntry } from '../domain/types.ts';
 
 /**
@@ -25,10 +28,20 @@ export type Selection = string; // a playoff round id, 'all', or a custom period
 export interface AppState {
   version: number;
   league: LeagueConfig;
+  /** The league's scoring categories (drive the Stats Normalizer, Player Rankings and Player Rater); unconfirmed defaults until the user saves League Settings. */
+  scoring: ScoringSettings;
   periods: Period[];
+  /**
+   * The user has seen the playoff round dates and saved League Settings (2026-12-01). The default dates keep the app working but may not be the
+   * user's league's playoff weeks, so until this is true League Settings asks for a review; it is not a missing or invalid setting and does not
+   * set `setupNeeds`. Saving League Settings confirms it. A save counts as reviewed only if it holds this confirmation or dates that differ from the defaults.
+   */
+  periodsReviewed: boolean;
   custom: { start: ISODate; end: ISODate };
   selection: Selection;
   roster: RosterEntry[];
+  /** The user's league eligibility overrides (League Settings, 2026-12-02): player key → positions. Browser-local, never in the published data; empty for users who never customize. */
+  eligibility: EligibilityOverrides;
   /** Players the user created because no data record matched. */
   customPlayers: Player[];
   /** The user's start/sit choices by date, for the saved roster. Dates without choices are fully automatic. */
@@ -38,9 +51,22 @@ export interface AppState {
 
 export const EMPTY_SCENARIO: Scenario = { drops: [], adds: [] };
 
-/** What still needs the user's input (2026-11-26): each clears on its own, never by visiting a tab. */
-export function setupNeeds(state: Pick<AppState, 'league' | 'roster'>): { league: boolean; roster: boolean } {
-  return { league: !isLeagueComplete(state.league), roster: state.roster.length === 0 };
+/**
+ * What still needs the user's input (2026-11-26): each clears on its own, never by visiting a tab.
+ * League Settings also needs confirmed scoring categories (2026-11-28), for new and existing users: the amber "!" prompts the
+ * user to confirm the categories so player evaluation reflects their league, not the unconfirmed defaults.
+ */
+export function setupNeeds(state: Pick<AppState, 'league' | 'roster' | 'scoring'>): { league: boolean; roster: boolean } {
+  return { league: !isLeagueComplete(state.league) || !isScoringComplete(state.scoring), roster: state.roster.length === 0 };
+}
+
+/** What exactly the League Settings "!" is waiting for (empty when complete; non-empty exactly when `setupNeeds(...).league`). */
+export const leagueSetupGaps = (state: Pick<AppState, 'league' | 'scoring'>): SetupGap[] => leagueGaps(state.league, state.scoring);
+
+/** All setup is complete: roster, league and confirmed scoring categories. Unused by the current UI (the Custom Insights page was removed 2026-11-30); kept for the future Insights Engine. */
+export function customInsightsReady(state: Pick<AppState, 'league' | 'roster' | 'scoring'>): boolean {
+  const n = setupNeeds(state);
+  return !n.league && !n.roster;
 }
 
 export function initialState(): AppState {
@@ -48,10 +74,13 @@ export function initialState(): AppState {
     version: STATE_VERSION,
     // New users start with a blank league (roster size, IR slots, slot counts); playoff rounds keep their defaults.
     league: structuredClone(NEW_USER_LEAGUE),
+    scoring: structuredClone(DEFAULT_SCORING),
     periods: structuredClone(DEFAULT_PERIODS),
+    periodsReviewed: false,
     custom: { start: DEFAULT_PERIODS[0]!.start, end: DEFAULT_PERIODS[DEFAULT_PERIODS.length - 1]!.end },
     selection: DEFAULT_PERIODS[0]!.id,
     roster: [],
+    eligibility: {},
     customPlayers: [],
     manual: {},
     scenario: EMPTY_SCENARIO,
@@ -63,6 +92,8 @@ export type Action =
   | { type: 'setCustom'; start: ISODate; end: ISODate }
   | { type: 'setPeriods'; periods: Period[] }
   | { type: 'setLeague'; league: LeagueConfig }
+  | { type: 'setScoring'; scoring: ScoringSettings }
+  | { type: 'setEligibility'; eligibility: EligibilityOverrides }
   | { type: 'addPlayers'; ids: string[] }
   | { type: 'removePlayer'; id: string }
   | { type: 'updateEntry'; id: string; patch: Partial<Omit<RosterEntry, 'playerId'>> }
@@ -113,11 +144,15 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'setPeriods': {
       const ids = new Set(action.periods.map((p) => p.id));
       const selection = state.selection === 'all' || state.selection === 'custom' || ids.has(state.selection) ? state.selection : 'all';
-      return { ...state, periods: action.periods, selection };
+      return { ...state, periods: action.periods, periodsReviewed: true, selection };
     }
     case 'setLeague':
       // Roster and lineups are kept; conflicts are reported for the user to resolve.
       return { ...state, league: action.league };
+    case 'setScoring':
+      return { ...state, scoring: action.scoring };
+    case 'setEligibility':
+      return { ...state, eligibility: action.eligibility };
     case 'addPlayers': {
       const have = new Set(state.roster.map((e) => e.playerId));
       const added = action.ids.filter((id) => !have.has(id) && (have.add(id), true));
@@ -291,14 +326,20 @@ export function deserialize(raw: string | null): { state: AppState; notice?: str
     // Saved data means an existing user: an unreadable saved league falls back to the standard defaults
     // as before, never to the new-user blank league.
     league: league ?? structuredClone(DEFAULT_LEAGUE),
+    // Saves from before scoring categories existed load as the preselected, unconfirmed default.
+    scoring: loadScoring(data.scoring),
     periods: periods ?? base.periods,
+    periodsReviewed: false, // set below
     custom,
     selection: typeof data.selection === 'string' ? data.selection : base.selection,
     roster: roster ?? [],
+    eligibility: loadEligibility(data.eligibility),
     customPlayers: loadCustomPlayers(data.customPlayers),
     manual: loadManual(data.manual),
     scenario: loadScenario(data.scenario),
   };
+  // Reviewed only by an explicit confirmation (saving League Settings) or by dates that are not the defaults; never inferred from other saved settings (owner decision 2026-12-01).
+  state.periodsReviewed = data.periodsReviewed === true || JSON.stringify(state.periods) !== JSON.stringify(DEFAULT_PERIODS);
   if (state.selection !== 'all' && state.selection !== 'custom' && !state.periods.some((p) => p.id === state.selection)) state.selection = 'all';
   return { state, ...(problems.length ? { notice: `Some saved ${problems.join(' and ')} couldn't be restored and were reset to defaults.` } : {}) };
 }

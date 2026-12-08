@@ -1,7 +1,8 @@
-import type { CSSProperties } from 'react';
+import { PlayerName } from './PlayerCard.tsx';
+import { useMemo, type CSSProperties } from 'react';
 import { formatShort, weekday } from '../domain/dates.ts';
-import { playerSchedule } from '../domain/lineupActions.ts';
-import type { LineupPlayer } from '../domain/optimizer.ts';
+import { playerSchedule, summarizeDays } from '../domain/lineupActions.ts';
+import { expandSeats, type LineupPlayer } from '../domain/optimizer.ts';
 import { opponent } from '../domain/schedule.ts';
 import type { ISODate } from '../domain/types.ts';
 import { useApp, type Window } from './context.ts';
@@ -25,20 +26,18 @@ const isGoalie = (p: LineupPlayer) => p.positions.length > 0 && p.positions.ever
 export function ScheduleGrid({
   window: w,
   active,
-  selectedDate,
-  onDate,
   onCell,
 }: {
   window: Window;
   active?: { playerId: string; date: ISODate };
-  /** The day selected in the Lineup tab: its header is highlighted. */
-  selectedDate?: ISODate;
-  /** A date header was tapped (opens that day in Set Lineup). */
-  onDate: (date: ISODate) => void;
   onCell: (playerId: string, date: ISODate, el: HTMLElement) => void;
 }) {
-  const { days, lineupPlayers } = useApp();
-  const list = w.dates.map((d) => days.get(d)!).filter(Boolean);
+  const { days, lineupPlayers, state } = useApp();
+  const list = useMemo(() => w.dates.map((d) => days.get(d)!).filter(Boolean), [w.dates, days]);
+  // Each day's existing indicator (the same classification as Set Lineup's calendar, from the same day results):
+  // red = an avoidable benching (a game fits an open eligible slot), yellow = games with no room in the lineup.
+  const seats = useMemo(() => expandSeats(state.league.slots), [state.league.slots]);
+  const attention = useMemo(() => new Map(summarizeDays(list, lineupPlayers, seats).map((s) => [s.date, s.attention])), [list, lineupPlayers, seats]);
   const groups = [
     { label: 'Skaters', rows: lineupPlayers.filter((p) => !p.onIr && !isGoalie(p)) },
     { label: 'Goalies', rows: lineupPlayers.filter((p) => !p.onIr && isGoalie(p)) },
@@ -51,15 +50,12 @@ export function ScheduleGrid({
   // already scrolled), so the page never gets "stuck" behind a half-visible grid; then the grid scrolls
   // its rows under its sticky header, and at its ends the page continues.
   return (
-    <div className="sg" style={style}>
-      <p className="sg-key small">
-        <span className="sg-cell on sg-sample">TEAM</span> In lineup <span className="sg-cell off sg-sample">TEAM</span> Not in lineup
-        <span className="muted">@ = away game. Tap a game for options.</span>
-      </p>
+    <div className={`sg ${w.dates.length > 14 ? 'sg-many' : ''}`} style={style}>
       <StickyHeadTable
         tableClass="sg-table"
         scrollClass="sg-scroll"
         fixedLayout
+        passThrough
         colgroup={
           <colgroup>
             <col className="sg-col-name" />
@@ -70,25 +66,36 @@ export function ScheduleGrid({
         }
         head={
           <tr>
-              <th className="sg-name sg-corner">Player</th>
+              {/* The key sits in the otherwise empty corner (2026-11-28 redesign), so it stays in view with the
+                  sticky date header instead of taking a line above the grid. */}
+              <th className="sg-name sg-corner">
+                <span className="sr-only">Player</span>
+                <span className="sg-legend" aria-hidden="true">
+                  <span className="sg-legend-item">
+                    <span className="sg-swatch on" /> In lineup
+                  </span>
+                  <span className="sg-legend-item">
+                    <span className="sg-swatch off" /> Not in lineup
+                  </span>
+                  <span className="sg-legend-item sg-legend-away">@ away game</span>
+                </span>
+              </th>
               {list.map((d, i) => {
                 const showMonth = i === 0 || d.date.slice(8) === '01';
-                const sel = d.date === selectedDate;
                 return (
-                  <th key={d.date} className={`sg-date ${sel ? 'sel' : ''}`} title={`${weekday(d.date)} ${formatShort(d.date)}: ${d.usable} of ${d.scheduled} games fit your lineup`}>
-                    {/* Tapping a date opens that day in Set Lineup (2026-11-26); the selected day is highlighted. */}
-                    <button
-                      type="button"
-                      className="sg-date-btn"
-                      aria-current={sel ? 'date' : undefined}
-                      aria-label={`${weekday(d.date)} ${formatShort(d.date)}, ${d.usable} of ${d.scheduled} games fit: open in Set Lineup`}
-                      onClick={() => onDate(d.date)}
-                    >
-                      <span className="sg-month">{showMonth ? MONTHS[Number(d.date.slice(5, 7)) - 1] : ' '}</span>
-                      <span className="sg-wd">{weekday(d.date).slice(0, 2)}</span>
+                  <th
+                    key={d.date}
+                    className="sg-date"
+                    title={`${weekday(d.date)} ${formatShort(d.date)}: ${d.usable} of ${d.scheduled} games fit your lineup`}
+                  >
+                    {/* A plain grid header (2026-11-28: tapping no longer opens Set Lineup, and no day is highlighted). Three lines: the month on the first column and each 1st (the
+                        weekday otherwise), the day, and the fit count. Screen readers get the full date and count. */}
+                    <span className="sr-only">{`${weekday(d.date)} ${formatShort(d.date)}, ${d.usable} of ${d.scheduled} games fit`}</span>
+                    <span aria-hidden="true">
+                      {showMonth ? <span className="sg-month">{MONTHS[Number(d.date.slice(5, 7)) - 1]}</span> : <span className="sg-wd">{weekday(d.date).slice(0, 2)}</span>}
                       <span className="sg-dn">{Number(d.date.slice(8))}</span>
-                      <span className={`sg-fit ${d.manual ? 'man' : ''}`}>{d.scheduled ? `${d.usable}/${d.scheduled}` : '–'}</span>
-                    </button>
+                      <span className={`sg-fit ${d.manual ? 'man' : ''} ${attention.get(d.date) ? `att-${attention.get(d.date)}` : ''}`}>{d.scheduled ? `${d.usable}/${d.scheduled}` : '–'}</span>
+                    </span>
                   </th>
                 );
               })}
@@ -112,7 +119,7 @@ export function ScheduleGrid({
                       <span className="sg-name-in">
                         <PreferredToggle id={p.id} name={p.name} preferred={!!p.preferred} />
                         <span className="sg-player">
-                          <span className="sg-pname">{p.name}</span>
+                          <span className="sg-pname"><PlayerName nhlId={p.nhlId} name={p.name} /></span>
                           <span className="sg-meta">
                             <PosBadges positions={p.positions} />
                             {p.onIr && <span className="badge">IR</span>}

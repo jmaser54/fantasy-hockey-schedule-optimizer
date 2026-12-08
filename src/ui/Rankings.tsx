@@ -2,12 +2,32 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { formatShort, weekday } from '../domain/dates.ts';
 import { isLightNight, rankTeams } from '../domain/rankings.ts';
 import { opponent } from '../domain/schedule.ts';
-import { formatRosterList, gridCell, matchupsOn, nextSort, rosterPlayersByTeam, sortTeamRows, type RosteredPlayer, type SortState, type TeamRow } from '../domain/teamSchedules.ts';
+import { gridCell, matchupsOn, nextSort, toggleNight, rosterPlayersByTeam, sortTeamRows, type RosteredPlayer, type SortState, type TeamRow } from '../domain/teamSchedules.ts';
 import type { ISODate, TeamId } from '../domain/types.ts';
 import { useApp, type Window } from './context.ts';
 import { StickyHeadTable } from './StickyHead.tsx';
+import { sortHeadKeys } from './common.tsx';
+import { PlayerName } from './PlayerCard.tsx';
 
 /** Schedules tab: Games per Night and the NHL Team Schedules table, governed by the selected date range. */
+/**
+ * A column heading that, on phones (styles.css, max-width 600px), breaks only at its spaces and lays out as narrow as its longest word ("Light-Night Games" → "Light-Night" / "Games", "Round 1" → "Round" / "1",
+ * any renamed round the same way). Each word stays whole (no hyphenating, no break inside "Light-Night"); the text content is unchanged, and desktop shows it on one line as before.
+ */
+export function HeaderWords({ text }: { text: string }) {
+  const words = text.split(' ');
+  return (
+    <span className="hw">
+      {words.map((w, i) => (
+        <Fragment key={i}>
+          {i > 0 && ' '}
+          <span className="hw-w">{w}</span>
+        </Fragment>
+      ))}
+    </span>
+  );
+}
+
 export function RankingsView({ onGoRoster }: { onGoRoster: () => void }) {
   return (
     <div className="stack">
@@ -65,7 +85,7 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
     : [{ key: 'games', label: 'Games', title: `Games in ${selected.name} (${formatShort(selected.start)} – ${formatShort(selected.end)})` }];
   // Next Week is about the week ahead: no Full Playoffs context column there.
   const summaryCol: Column | null =
-    !isAll && selected.id !== 'week' && allWindow ? { key: 'summary', label: 'Full Playoffs', title: 'All rounds combined, for context. Not limited to the selected range.' } : null;
+    !isAll && selected.id !== 'week' && selected.id !== 'thisWeek' && allWindow ? { key: 'summary', label: 'Full Playoffs', title: 'All rounds combined, for context. Not limited to the selected range.' } : null;
   const numericKeys = [...gameCols.map((c) => c.key), 'light', ...(summaryCol ? ['summary'] : []), 'mine'];
 
   const defaultSort: SortState = { key: 'games', dir: 'desc' };
@@ -91,43 +111,47 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
   });
   const sorted = sortTeamRows(rows, activeSort, ['games', 'light']);
 
-  const sortTh = (key: string, label: string, title: string, extra = '') => {
+  const sortTh = (key: string, label: string, title: string, extra = '', wrap = false) => {
     const isActive = activeSort.key === key;
     return (
       <th
         className={`sortable ${key === 'team' ? '' : 'n'} ${extra} ${isActive ? 'active' : ''}`}
         title={`${title}. Click to sort${isActive ? '; click again to reverse' : ''}.`}
         aria-sort={isActive ? (activeSort.dir === 'desc' ? 'descending' : 'ascending') : 'none'}
-        onClick={() => setSort(nextSort(activeSort, key))}
+        onClick={() => setSort(nextSort(activeSort, key))} {...sortHeadKeys}
       >
-        {label}
-        {isActive ? (activeSort.dir === 'desc' ? ' ↓' : ' ↑') : ''}
+        {wrap ? <HeaderWords text={label} /> : label}
       </th>
     );
   };
+  // The team whose game dates are open (the chevron / row click) outlines its nights in the Games per Night chart.
+  const teamDates = useMemo(
+    () => (expanded?.kind === 'games' ? new Set(selected.dates.filter((d) => data.schedule.teamGameOn(expanded.team, d))) : undefined),
+    [expanded, selected.dates, data.schedule],
+  );
   const toggle = (team: TeamId, kind: 'games' | 'players') =>
     setExpanded(expanded?.team === team && expanded.kind === kind ? null : { team, kind });
   const colCount = 2 + gameCols.length + 1 + (summaryCol ? 1 : 0) + 1;
 
   return (
     <>
-      <GamesPerNight />
+      <GamesPerNight teamDates={teamDates} />
       <RosterPill onGoRoster={onGoRoster} />
       <section className="panel">
         <div className="panel-head">
           <h2>NHL Team Schedules</h2>
         </div>
         <StickyHeadTable
-          tableClass={`team-table ${selected.id === 'week' ? 'next-week' : ''}`}
+          tableClass={`team-table ${selected.id === 'week' || selected.id === 'thisWeek' ? 'next-week' : ''}`}
           scrollClass="table-wrap"
           head={
               <tr>
-                <th className="n">#</th>
-                {sortTh('team', 'Team', 'Team name')}
+                <th className="n rk">#</th>
+                {sortTh('team', 'Team', 'Team name', 'sticky')}
                 {gameCols.map((c) => (
-                  <Fragment key={c.key}>{sortTh(c.key, c.label, c.title)}</Fragment>
+                  <Fragment key={c.key}>{sortTh(c.key, c.label, c.title, '', c.key.startsWith('round:'))}</Fragment>
                 ))}
-                {sortTh('light', 'Light-Night Games', `Games on nights with 8 or fewer NHL games, in ${selected.name}. Those games compete with fewer of your other players for lineup spots`)}
+                {sortTh('light', 'Light-Night Games', `Games on nights with 8 or fewer NHL games, in ${selected.name}. Those games compete with fewer of your other players for lineup spots`, '', true)}
                 {summaryCol && sortTh(summaryCol.key, summaryCol.label, summaryCol.title, 'summary-col')}
                 {sortTh('mine', 'Your Players', 'Players on your roster from this team. Click a count to see them')}
               </tr>
@@ -139,8 +163,8 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
                 return (
                   <Fragment key={r.team}>
                     <tr onClick={() => toggle(r.team, 'games')} style={{ cursor: 'pointer' }}>
-                      <td className="n muted">{idx + 1}</td>
-                      <td>
+                      <td className="n muted rk">{idx + 1}</td>
+                      <td className="sticky">
                         <div className="team-cell">
                           <span className="team-abbr">{r.team}</span>
                           <span className="muted small">{data.teams.find((t) => t.id === r.team)?.name}</span>
@@ -205,7 +229,7 @@ function RosterPill({ onGoRoster }: { onGoRoster: () => void }) {
 }
 
 /** League-wide games per night in the selected range; each bar reveals that night's matchups on demand. */
-function GamesPerNight() {
+function GamesPerNight({ teamDates }: { teamDates?: ReadonlySet<ISODate> }) {
   const { data, selected } = useApp();
   // Hover (mouse) and keyboard focus show a floating tooltip only, so nothing moves; a click or tap
   // pins the night and opens its matchups below the chart (2026-11-26).
@@ -268,9 +292,9 @@ function GamesPerNight() {
               onPointerLeave={() => setTip(null)}
               onFocus={(e) => e.currentTarget.matches(':focus-visible') && showTip(d, e.currentTarget)}
               onBlur={() => setTip(null)}
-              onClick={() => setPinned(pinned === d ? null : d)}
+              onClick={() => setPinned(toggleNight(pinned, d))}
             >
-              <div className={`bar ${isLightNight(n, data.teams.length) ? 'light' : ''}`} style={{ height: `${(n / maxNight) * 44}px` }} />
+              <div className={`bar ${isLightNight(n, data.teams.length) ? 'light' : ''} ${teamDates?.has(d) ? 'team-game' : ''}`} style={{ height: `${(n / maxNight) * 44}px` }} />
               <span className="lbl">{d.slice(8).replace(/^0/, '')}</span>
             </button>
           ))}
@@ -290,9 +314,6 @@ function GamesPerNight() {
                 ))}
                 {matchups.length === 0 && <span className="muted">No NHL games.</span>}
               </span>
-              <button className="icon-btn" aria-label="Close matchups" onClick={() => setPinned(null)}>
-                ✕
-              </button>
             </>
           ) : null}
         </div>
@@ -348,7 +369,14 @@ function MinePill({ team, count, open, onToggle }: { team: TeamId; count: number
 function TeamPlayers({ team, players }: { team: TeamId; players: RosteredPlayer[] }) {
   return (
     <div className="team-players" aria-label={`Your players on ${team}`}>
-      {formatRosterList(players)}
+      {/* Same text as formatRosterList; each name opens the Player Card. The wrapper stops the click so the row and its toggles never see it. */}
+      {players.map((p, i) => (
+        <span key={p.id} onClick={(e) => e.stopPropagation()}>
+          {i > 0 && ', '}
+          <PlayerName nhlId={p.nhlId} name={p.name} />
+          {` (${p.positions.join(', ')}${p.onIr ? ' [IR]' : ''})`}
+        </span>
+      ))}
     </div>
   );
 }
@@ -376,10 +404,9 @@ function ScheduleGrid() {
     <th
       className={`sortable ${cls} ${sort.key === key ? 'active' : ''}`}
       aria-sort={sort.key === key ? (sort.dir === 'desc' ? 'descending' : 'ascending') : 'none'}
-      onClick={() => setSort(nextSort(sort, key))}
+      onClick={() => setSort(nextSort(sort, key))} {...sortHeadKeys}
     >
       {label}
-      {sort.key === key ? (sort.dir === 'desc' ? ' ↓' : ' ↑') : ''}
     </th>
   );
 
@@ -390,6 +417,15 @@ function ScheduleGrid() {
         <span className="small muted">
           {selected.name}, {formatShort(selected.start)} – {formatShort(selected.end)}
         </span>
+        {/* Blue-dot key (2026-11-30), in the head like Games per Night's legend; shown only when there is a dot to explain. */}
+        {rows.some((r) => (r.values.mine ?? 0) > 0) && (
+          <span className="legend">
+            <span>
+              <span className="mine-dot" style={{ marginRight: 5 }} />
+              You have players on this team
+            </span>
+          </span>
+        )}
       </div>
       <StickyHeadTable
         tableClass="sgrid"

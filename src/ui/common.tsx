@@ -1,5 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useMemo, useState, type KeyboardEvent } from 'react';
 import { buildPlayerIndex, searchPlayers } from '../domain/rosterImport.ts';
+import { describeIssue, type RosterIssue } from '../domain/roster.ts';
 import { POSITIONS, POSITION_LABELS, type Player, type Position } from '../domain/types.ts';
 import { useApp } from './context.ts';
 
@@ -15,15 +16,16 @@ export function PosBadges({ positions }: { positions: readonly Position[] }) {
   );
 }
 
-export function PosToggles({ value, onChange }: { value: readonly Position[]; onChange: (v: Position[]) => void }) {
+export function PosToggles({ value, onChange, options = POSITIONS, disabled }: { value: readonly Position[]; onChange: (v: Position[]) => void; /** The positions offered (all five by default). */ options?: readonly Position[]; disabled?: boolean }) {
   return (
     <span className="pos-toggles">
-      {POSITIONS.map((p) => (
+      {options.map((p) => (
         <button
           key={p}
           type="button"
           title={POSITION_LABELS[p]}
           aria-pressed={value.includes(p)}
+          disabled={disabled}
           onClick={() => onChange(value.includes(p) ? value.filter((x) => x !== p) : POSITIONS.filter((x) => x === p || value.includes(x)))}
         >
           {p}
@@ -104,41 +106,6 @@ export function Delta({ value }: { value: number }) {
   return <span className={value > 0 ? 'delta-pos' : 'delta-neg'}>{value > 0 ? `+${value}` : `−${-value}`}</span>;
 }
 
-/** Small "i" button that reveals an explanation on hover, or on click/tap (mobile, keyboard). */
-export function InfoTip({ label, children }: { label: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const [hover, setHover] = useState(false);
-  const id = useId();
-  const ref = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent | TouchEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('touchstart', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('touchstart', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
-  return (
-    <span className="infotip" ref={ref} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
-      <button type="button" className="info-btn" aria-label={label} aria-expanded={open} aria-controls={id} onClick={() => setOpen((o) => !o)}>
-        i
-      </button>
-      {(open || hover) && (
-        <span id={id} role="tooltip" className="infotip-pop">
-          {children}
-        </span>
-      )}
-    </span>
-  );
-}
-
 /** ★ toggle for a roster player's Preferred status. */
 export function PreferredToggle({ id, name, preferred }: { id: string; name: string; preferred: boolean }) {
   const { dispatch } = useApp();
@@ -153,5 +120,41 @@ export function PreferredToggle({ id, name, preferred }: { id: string; name: str
     >
       {preferred ? '★' : '☆'}
     </button>
+  );
+}
+
+/** Keyboard access for a sortable `<th>` (2026-12-04): Tab reaches it, Enter or Space sorts, exactly like a click. (The hidden copy of the header is never focusable.) */
+export const sortHeadKeys = {
+  tabIndex: 0,
+  onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault();
+    e.currentTarget.click();
+  },
+};
+
+/**
+ * The saved roster doesn't fit the league settings (2026-12-04): the same notice as My Roster's (`validateRoster` / `describeIssue`, `.notice`), with buttons to the two places that
+ * fix it, shown on Lineup and Trade Lab (the pages that work from the saved roster). No live-region role: it is on the page when the user arrives, not the result of an edit.
+ */
+export function RosterMismatchNotice({ issues, onRoster, onSettings }: { issues: readonly RosterIssue[]; onRoster: () => void; onSettings: () => void }) {
+  if (issues.length === 0) return null;
+  return (
+    <div className="notice roster-mismatch">
+      <b>Roster doesn’t fit your league settings</b>
+      <ul>
+        {issues.map((i, k) => (
+          <li key={k}>{describeIssue(i)}</li>
+        ))}
+      </ul>
+      <div className="notice-actions">
+        <button type="button" className="btn small" onClick={onRoster}>
+          My Roster
+        </button>
+        <button type="button" className="btn small" onClick={onSettings}>
+          League Settings
+        </button>
+      </div>
+    </div>
   );
 }

@@ -4,3 +4,7 @@ dist
 .DS_Store
 data-raw
 *.tsbuildinfo
+.insights-state
+.snapshot-source
+.snapshot-apply
+.snapshot-backup

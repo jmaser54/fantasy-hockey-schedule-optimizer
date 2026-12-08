@@ -10,7 +10,7 @@ Fantasy hockey playoff optimizer: maximizes **usable player-games** (not points)
 | Layer | Files | Notes |
 |---|---|---|
 | Domain (pure, tested) | `src/domain/*` | dates, schedule index, team stints, matching, optimizer, roster rules, rankings, name matching |
-| Data pipeline (Node) | `scripts/refresh-data.ts`, `src/data/pipeline/*` | fetch → strict parse → reconcile → validate → write `public/data/*.json` |
+| Data pipeline (Node) | `scripts/sync-snapshot.ts`, `src/data/pipeline/*` | take the Testing repository's complete snapshot → verify the release manifest → validate the staged copy → write `public/data/*.json` and `data/release.json` together |
 | Data format/validation (shared) | `src/data/format.ts`, `src/data/validate.ts`, `src/data/load.ts` | same checks in the refresh script, CI (`scripts/check-data.ts`) and the app |
 | State | `src/state/appState.ts` | reducer, scenario/undo, tolerant persistence |
 | UI | `src/ui/*` | Team schedules, Roster, Lineup, Trade lab, Settings |
@@ -38,7 +38,7 @@ Fantasy hockey playoff optimizer: maximizes **usable player-games** (not points)
 - The ESPN↔NHL match uses exact names first, then a loose name (ignoring middle initials) plus team plus position. Real case handled: VAN has two Elias Petterssons (C and D), and ESPN calls the D "Elias N. Pettersson".
 - ESPN-only players (about 810: prospects, minor-leaguers, injured non-roster players and some retired players) are included so they can be added, using ESPN's team and positions. The data marks them `inactive` (not on any NHL current roster at the last refresh); the app does not display this.
 - **Traded players:** each refresh compares against the previous snapshot. A team change closes the old stint the day before and opens the new one on the refresh date. Every date resolves to exactly one team, so a traded player's games are never double-counted.
-- **Refresh:** `.github/workflows/refresh-data.yml` runs daily and on pipeline changes, then commits the validated snapshot. If any validation fails, nothing is written.
+- **Data:** `.github/workflows/sync-snapshot.yml` applies each new complete snapshot published by the Testing repository (only when `SYNC_APPLY` is `true`), commits it and redeploys. A rejected snapshot is never applied and fails the run; if the current snapshot is more than 48 hours old the run fails too.
 - **Dates:** `YYYY-MM-DD` strings in the NHL's Eastern game-date convention. There's no local-time `Date` arithmetic.
 
 - **Contact form:** League Settings → Contact is a standard FormSubmit form post with the same recipient and settings as Letter Ladder's `contact.html` (`src/contact.ts`). FormSubmit then returns the visitor here (`_next` with `?contact=sent`), and the app shows "Message sent". The recipient address is visible in the page source, as it is on Letter Ladder.

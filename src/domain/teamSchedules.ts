@@ -18,6 +18,11 @@ export function defaultDir(key: string): SortDir {
 }
 
 /** Clicking the active column reverses it; clicking another column selects it in its default direction. */
+/** Games per Night: tapping a bar pins that night; tapping the pinned night again (the only way to close its games list) unpins it. */
+export function toggleNight(pinned: ISODate | null, night: ISODate): ISODate | null {
+  return pinned === night ? null : night;
+}
+
 export function nextSort(current: SortState, key: string): SortState {
   if (current.key === key) return { key, dir: current.dir === 'asc' ? 'desc' : 'asc' };
   return { key, dir: defaultDir(key) };
@@ -72,6 +77,8 @@ export interface RosteredPlayer {
   name: string;
   positions: Position[];
   onIr: boolean;
+  /** For the Player Card; players without one are plain text. */
+  nhlId?: number;
 }
 
 /** Rostered players grouped by their current NHL team, names A→Z. Uses the roster's eligibility overrides. */
@@ -85,7 +92,7 @@ export function rosterPlayersByTeam(
     if (!p) continue;
     const positions = e.positionsOverride && e.positionsOverride.length > 0 ? e.positionsOverride : p.positions;
     const list = out.get(p.team) ?? [];
-    list.push({ id: p.id, name: p.name, positions, onIr: e.onIr });
+    list.push({ id: p.id, name: p.name, positions, onIr: e.onIr, ...(p.nhlId !== undefined ? { nhlId: p.nhlId } : {}) });
     out.set(p.team, list);
   }
   for (const list of out.values()) list.sort((a, b) => a.name.localeCompare(b.name));

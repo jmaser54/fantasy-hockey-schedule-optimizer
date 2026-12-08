@@ -47,7 +47,7 @@ button { cursor: pointer; }
 
 /* Shell */
 .topbar { background: var(--surface); }
-/* Only the tab bar (tabs + League Settings) stays pinned; the title and tagline scroll away. */
+/* Only the tab bar (tabs + League Settings) stays pinned; the title scrolls away. */
 .tabbar { position: sticky; top: 0; z-index: 20; background: var(--surface); border-bottom: 1px solid var(--border); }
 .tabbar .topbar-inner { padding-top: 0; }
 .tabbar .tabs { margin-top: 0; }
@@ -55,9 +55,10 @@ button { cursor: pointer; }
 .tabbar-row .tabs { flex: 1 1 auto; min-width: 0; }
 .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 10px 16px 0; }
 .brand-row { display: flex; align-items: center; gap: 12px; }
-.brand { font-weight: 700; font-size: 16px; letter-spacing: -0.01em; margin-right: auto; }
-.tagline { margin: 0; padding: 1px 0 6px; font-size: 12px; color: var(--muted); }
-.brand span { color: var(--accent); }
+/* Brand lockup (approved 2026-11-30, all deep slate). --mark is the symbol file's box; the type size and gap
+   keep the approved proportions: capitals 250/568 and gap 150/568 of the mark's height. */
+.brand { --mark: 36px; display: flex; align-items: center; gap: calc(var(--mark) * 0.238); margin-right: auto; font-weight: 600; font-size: calc(var(--mark) * 0.555); line-height: 1; letter-spacing: -0.012em; white-space: nowrap; color: var(--text); }
+.brand img { display: block; flex: none; width: calc(var(--mark) * 535.8 / 473.5); height: var(--mark); } /* the logo's own proportions (535.8:473.5); never stretched */
 .tabs { display: flex; gap: 2px; margin-top: 8px; overflow-x: auto; }
 .tab {
   border: 0; background: none; padding: 8px 12px 10px; color: var(--muted); font-weight: 600;
@@ -89,6 +90,9 @@ main { max-width: 1200px; margin: 0 auto; padding: 16px; }
 .btn.ghost { border-color: transparent; background: none; color: var(--accent); padding: 4px 8px; }
 .btn.small { padding: 3px 8px; font-size: 12px; }
 .btn:disabled { opacity: 0.5; cursor: default; }
+/* Trade Lab Update Roster when it has changes to apply: a clear green, distinct from the site's --good teal. */
+.btn.apply:not(:disabled) { background: #2b8a3e; border-color: #237032; color: #fff; }
+.btn.apply:not(:disabled):hover { background: #237032; }
 .icon-btn { border: 0; background: none; color: var(--muted); padding: 4px 6px; border-radius: 6px; }
 .icon-btn:hover { background: var(--surface-2); color: var(--text); }
 
@@ -98,6 +102,11 @@ main { max-width: 1200px; margin: 0 auto; padding: 16px; }
 .panel-body.roster-body { gap: 12px; padding-top: 8px; }
 /* My Roster action row (2026-11-26): Add Players, then Clear Roster to its right; wraps only if it must. */
 .roster-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+/* My Roster header (2026-12-01): title, actions and View Lineup on one row; no rule under it when there is nothing below (entry tools folded, no notice). */
+.roster-head h2 { margin-right: 0; }
+.roster-head .roster-actions { margin-left: 8px; }
+.roster-head .roster-lineup-btn { margin-left: auto; }
+.roster-head.solo { border-bottom: 0; }
 /* The entry tools' switcher, with the collapse chevron at its right once the roster has players (2026-11-26). */
 .entry-head { display: flex; align-items: center; gap: 8px; }
 .entry-head .mode-switch { flex: 1 1 auto; min-width: 0; }
@@ -117,6 +126,9 @@ main { max-width: 1200px; margin: 0 auto; padding: 16px; }
 }
 .roster-pill.has { cursor: default; border-color: var(--border); background: var(--surface); color: var(--text); font-weight: 500; }
 .period-modes, .period-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+/* Next Week's date range sits on its own line directly under the period selector, close to it (2026-11-28). */
+.period-modes { row-gap: 4px; }
+.period-modes .week-range { flex-basis: 100%; }
 .mode-toggle button { padding: 6px 16px; font-size: 14px; }
 .custom-periods { display: grid; gap: 6px; }
 .custom-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
@@ -142,6 +154,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 16px; }
 .notice { padding: 10px 12px; border-radius: 8px; background: var(--warn-soft); color: var(--text); border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); }
 .notice.error { background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 30%, transparent); }
 .notice ul { margin: 4px 0 0; padding-left: 18px; }
+.notice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .empty { text-align: center; padding: 32px 16px; color: var(--muted); }
 .empty strong { display: block; color: var(--text); font-size: 15px; margin-bottom: 4px; }
 
@@ -152,16 +165,37 @@ th, td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--bor
 th { font-size: 12px; color: var(--muted); font-weight: 600; background: var(--surface); }
 th.sortable { cursor: pointer; user-select: none; }
 th.sortable:hover { color: var(--text); }
+/* Sort arrow (2026-12-04): drawn from aria-sort, with zero layout width (it sits in the cell's padding), so sorting never changes a column's or the table's width. The last column's arrow is on the
+   label's left instead, so it can never extend past the table's edge. */
+th.sortable[aria-sort='descending']::after, th.sortable[aria-sort='ascending']::after { display: inline-block; width: 0; overflow: visible; white-space: nowrap; position: relative; left: 3px; }
+th.sortable[aria-sort='descending']::after { content: '↓'; }
+th.sortable[aria-sort='ascending']::after { content: '↑'; }
+th.sortable:last-child[aria-sort='descending']::before, th.sortable:last-child[aria-sort='ascending']::before { display: inline-block; width: 0; overflow: visible; white-space: nowrap; position: relative; left: -3px; direction: rtl; }
+th.sortable:last-child[aria-sort='descending']::before { content: '↓'; }
+th.sortable:last-child[aria-sort='ascending']::before { content: '↑'; }
+th.sortable:last-child[aria-sort]::after { content: none; }
+th.sortable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Sort stability (StickyHeadTable freezeKey): fixed layout at the frozen widths; on phones the numeric columns' padding is shared out equally (--frz-pad). */
+table.frz-pad :is(th, td).n:not(.rk) { padding-left: var(--frz-pad); padding-right: var(--frz-pad); }
+.sh-cap { position: absolute; left: -10000px; top: 0; width: auto; visibility: hidden; pointer-events: none; }
 th.active { color: var(--accent); }
 /* NHL Team Schedules (2026-11-25): the sorted column keeps the plain header colour; its arrow shows the sort. */
 table.team-table th.sortable.active { color: var(--muted); }
 table.team-table th.sortable.active:hover { color: var(--text); }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+td.n.rk-c, th.n.rk-c { text-align: center; } /* POS RK (2026-12-02): centered in its column */
 tr:last-child td { border-bottom: 0; }
 tbody tr:hover td { background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
+/* My Roster (2026-12-03): rows carry no hover / tap highlight (it stuck after a tap and meant nothing); IR, starred and status marks are separate and unchanged. */
+.roster-table tbody tr:hover td { background: none; }
+.roster-table { -webkit-tap-highlight-color: transparent; }
 /* Selected window column: emphasized text; tables keep a plain background (no shading). */
 .col-selected { font-weight: 700; color: var(--text); }
 th.col-selected { box-shadow: inset 0 -2px 0 var(--accent); }
+/* Team Schedules (2026-12-01): the # and Team columns stay pinned at the left while the rest scrolls sideways (the persistent header copy holds them too: .sh-strip .rk / .sticky). */
+table.team-table .rk { position: sticky; left: 0; z-index: 1; box-sizing: border-box; width: 38px; min-width: 38px; max-width: 38px; padding-left: 6px; padding-right: 6px; background: var(--surface); }
+table.team-table .sticky { position: sticky; left: 38px; z-index: 1; background: var(--surface); text-align: left; border-right: 1px solid var(--border); }
+table.team-table tbody tr:hover td.rk, table.team-table tbody tr:hover td.sticky { background: var(--surface-2); }
 .team-cell { display: flex; align-items: center; gap: 8px; }
 .team-abbr { font-weight: 700; width: 38px; }
 /* Team row expansion cue (2026-11-26): a small muted chevron after the name; points down when open. */
@@ -177,11 +211,11 @@ th.col-selected { box-shadow: inset 0 -2px 0 var(--accent); }
 .game-chip.light { border-color: var(--good); }
 
 /* Nightly strip */
-.strip { display: flex; gap: 2px; align-items: flex-end; height: 66px; padding: 6px 0 4px; overflow-x: auto; } /* top room for the selected bar's outline */
+.strip { display: flex; gap: 2px; align-items: flex-end; height: 66px; padding: 6px 2px 4px; overflow-x: auto; } /* top room for the selected bar's outline */
 .strip .bar-col { flex: 1 0 14px; display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 14px; }
 .strip .bar { width: 100%; border-radius: 3px 3px 0 0; background: var(--heat-3); }
 .strip .bar.light { background: var(--good); }
-.strip .lbl { font-size: 9px; color: var(--muted); }
+.strip .lbl { font-size: 11px; line-height: 13px; font-weight: 500; color: var(--muted); } /* the date under each night (owner request 2026-12-03): 11px was 9px; the 13px line keeps the chart's height as it was */
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--muted); align-items: center; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
 
@@ -189,6 +223,7 @@ th.col-selected { box-shadow: inset 0 -2px 0 var(--accent); }
 .strip button.bar-col { border: 0; background: none; padding: 0; cursor: pointer; border-radius: 3px; }
 .strip button.bar-col:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .strip .bar-col.active .bar { outline: 2px solid var(--text); outline-offset: 1px; }
+.strip .bar.team-game { outline: 2px solid var(--text); outline-offset: 0; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.9); } /* the selected team's game nights (2026-11-30): a 2px dark ring with a thin white inner keyline, so it reads on both the blue and the green bars; a pinned night's outline is offset */
 .strip .bar-col.active .lbl { color: var(--text); font-weight: 700; }
 .night-detail { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 28px; margin-top: 6px; font-size: 12px; }
 /* Games per Night interaction (2026-11-26): no reserved space until a night is chosen; hover shows a
@@ -284,7 +319,6 @@ th.col-selected { box-shadow: inset 0 -2px 0 var(--accent); }
 /* Lineup (rebuild 2026-11-23): period overview calendar, then the daily lineup. */
 .lu-overview-body, .lu-daily-body { display: flex; flex-direction: column; gap: 10px; }
 .lu-facts { margin: 0; color: var(--muted); }
-.lu-open-text { color: var(--bad); font-weight: 600; }
 .lu-manual-bar { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
 .lu-cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
 .lu-cal-head { text-align: center; font-size: 11px; font-weight: 700; color: var(--muted); }
@@ -300,9 +334,11 @@ th.col-selected { box-shadow: inset 0 -2px 0 var(--accent); }
 .lu-day-bar span { display: block; height: 100%; background: var(--accent); }
 /* Red alert dot (2026-11-25): a genuine open lineup spot that needs attention. */
 .lu-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #be123c; vertical-align: middle; }
-/* Day indicators (2026-11-26): crimson dot and bar = an avoidable benching; pale yellow tile = games that don't fit. */
+/* Day indicators: crimson dot and bar = an avoidable benching (2026-11-26); yellow dot and bar = games that don't fit
+   (2026-11-28, the same gold as Team Schedule's yellow counts; was a pale yellow tile). */
 .lu-day.att-avoidable .lu-day-bar span { background: #be123c; }
-.lu-day.att-capacity { background: #fdf6d3; }
+.lu-day.att-capacity .lu-day-bar span { background: #996e00; }
+.lu-dot.lu-dot-capacity { background: #996e00; }
 /* Bench rows: a thin crimson edge for a game that fits; a muted "No room" note for one that doesn't. */
 .lu-row.lu-avoid { box-shadow: inset 3px 0 0 #be123c; }
 .lu-noroom { color: var(--muted); font-size: 12px; }
@@ -313,8 +349,8 @@ th.col-selected { box-shadow: inset 0 -2px 0 var(--accent); }
 .lu-day-count-text { font-weight: 400; color: var(--muted); }
 .lu-manual-note { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .lu-manual-note .section-hint { margin: 0; }
-.lu-open { border: 1px solid color-mix(in srgb, var(--bad) 35%, var(--border)); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
-.lu-open h3 { margin: 0; font-size: 13px; color: var(--bad); }
+.lu-open { border: 1px solid color-mix(in srgb, #be123c 35%, var(--border)); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.lu-open h3 { margin: 0; font-size: 13px; color: #be123c; }
 .lu-open-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .lu-sub { margin: 4px 0 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 .lu-list { display: flex; flex-direction: column; }
@@ -349,7 +385,6 @@ button.lu-fill:hover .lu-empty { color: var(--accent); }
 .lu > .plan-views { grid-column: 1 / -1; }
 .sg { --sg-name: 150px; --sg-col: 48px; }
 .sg-panel-body { padding-top: 10px; }
-.sg-key { margin: 0 0 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
 .sg-table { table-layout: fixed; border-collapse: separate; border-spacing: 0; width: calc(var(--sg-name) + var(--sg-cols) * var(--sg-col)); }
 .sg-col-name { width: var(--sg-name); }
 .sg-col-date { width: var(--sg-col); }
@@ -358,19 +393,28 @@ button.lu-fill:hover .lu-empty { color: var(--accent); }
 .sg-table thead th { background: var(--surface); border-bottom: 1px solid var(--border); }
 .sg-table thead th.sg-corner { z-index: 2; }
 .sg-name { position: sticky; left: 0; z-index: 1; background: var(--surface); text-align: left; padding: 4px 6px 4px 0; border-right: 1px solid var(--border); }
-.sg-corner { font-size: 11px; font-weight: 700; color: var(--muted); vertical-align: bottom; padding-bottom: 6px; }
-.sg-date { padding: 4px 0 6px; text-align: center; font-weight: 400; line-height: 1.15; }
+.sg-corner { vertical-align: bottom; padding: 4px 6px 6px 0; }
+/* Grid key in the corner cell (2026-11-28): stays in view with the sticky date header. */
+.sg-legend { display: flex; flex-direction: column; gap: 3px; font-size: 11px; font-weight: 600; color: var(--muted); line-height: 1.15; }
+.sg-legend-item { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.sg-swatch { flex: none; width: 14px; height: 12px; border-radius: 3px; box-sizing: border-box; }
+.sg-swatch.on { background: var(--accent); }
+.sg-swatch.off { background: var(--surface); border: 1.5px solid #be123c; }
+.sg-date { padding: 4px 0 5px; text-align: center; font-weight: 400; line-height: 1.12; }
 .sg-date span { display: block; }
-.sg-month { font-size: 10px; font-weight: 700; color: var(--accent); }
-.sg-wd { font-size: 10px; color: var(--muted); }
-.sg-dn { font-size: 13px; font-weight: 700; }
-.sg-fit { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 2px; }
-.sg-fit.man { color: var(--accent); font-weight: 700; }
+.sg-month { font-size: 11px; font-weight: 700; color: var(--accent); }
+.sg-wd { font-size: 11px; font-weight: 600; color: var(--muted); }
+.sg-dn { font-size: 15px; font-weight: 700; }
+/* The day's fit count (2026-11-28: 13px bold, was 10px muted). */
+.sg-fit { font-size: 13px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; margin-top: 3px; letter-spacing: -0.01em; }
+/* Opportunity colors (2026-11-28, site-wide): red = an avoidable benching (a game fits an open eligible slot),
+   yellow = games with no room in the lineup; the same two as Set Lineup's day tiles and bench rows. Both are bold
+   colored text with a matching underline (yellow in a darker gold so it reads on white). Edited days are blue
+   unless red or yellow applies (listed last so they win). */
+.sg-fit.man { color: var(--accent); }
+.sg-fit.att-avoidable { color: #be123c; text-decoration: underline 2px #be123c; text-underline-offset: 3px; }
+.sg-fit.att-capacity { color: #996e00; text-decoration: underline 2px #996e00; text-underline-offset: 3px; }
 /* Date headers open that day in Set Lineup; the selected day is highlighted (2026-11-26). */
-.sg-date-btn { display: block; width: 100%; padding: 0; border: 0; border-radius: 6px; background: none; font: inherit; color: inherit; line-height: inherit; cursor: pointer; }
-.sg-date-btn:hover .sg-dn { color: var(--accent); }
-.sg-date.sel { background: var(--accent-soft); box-shadow: inset 0 -3px 0 var(--accent); }
-.sg-date.sel .sg-dn { color: var(--accent); }
 .sg-row > * { border-bottom: 1px solid var(--border); }
 /* Section breaks: Skaters, Goalies, IR. The label stays pinned with the player column. */
 .sg-group-row > * { background: var(--surface-2); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
@@ -380,11 +424,11 @@ tbody.sg-group + tbody.sg-group .sg-group-row > * { border-top: 6px solid var(--
 .sg-name-in { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .sg-name-in .star { flex: none; width: 26px; height: 36px; }
 .sg-player { display: flex; flex-direction: column; min-width: 0; }
-.sg-pname { white-space: normal; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.2; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.sg-pname { white-space: normal; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.15; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .sg-meta { display: flex; flex-wrap: wrap; gap: 2px; margin-top: 1px; }
-.sg-meta .pos, .sg-meta .badge { font-size: 9px; padding: 0 4px; }
+.sg-meta .pos, .sg-meta .badge { font-size: 10px; line-height: 13px; padding: 0 4px; }
 .sg-ir .sg-pname { color: var(--muted); }
-.sg-td { padding: 3px 2px; text-align: center; height: 44px; }
+.sg-td { padding: 2px; text-align: center; height: 42px; }
 .sg-cell { display: inline-flex; align-items: center; justify-content: center; width: 100%; min-height: 34px; padding: 0 1px; border-radius: 7px; font: inherit; font-size: 11px; font-weight: 700; letter-spacing: -0.02em; cursor: pointer; }
 .sg-cell.on { background: var(--accent); border: 1px solid var(--accent); color: #fff; }
 /* Not in lineup (2026-11-26): white with a crimson rounded border (was grey). */
@@ -392,9 +436,26 @@ tbody.sg-group + tbody.sg-group .sg-group-row > * { border-top: 6px solid var(--
 .sg-cell:hover { filter: brightness(0.95); }
 .sg-cell.here { outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: 1px; }
 .sg-cell:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.sg-sample { width: auto; min-height: 22px; padding: 0 6px; cursor: default; }
 @media (max-width: 600px) {
-  .sg { --sg-name: 112px; --sg-col: 44px; }
+  /* Seven days on a phone (2026-12-01): the player column is narrower and the date columns share whatever width is left, so a week fits an iPhone-width screen
+     (at 360px each day is about 36px, at 402px about 43px) with no sideways scrolling. A longer range (e.g. a custom one) is as wide as its days need at 36px each
+     and scrolls sideways as before; the player column stays pinned. */
+  .sg { --sg-name: 106px; --sg-col: 36px; }
+  .sg-table { width: max(100%, calc(var(--sg-name) + var(--sg-cols) * var(--sg-col))); }
+  .sg-col-date { width: auto; }
+  .sg-name-in .star { width: 20px; }
+  .sg-name { padding-right: 3px; }
+  .sg-pname { font-size: 12px; }
+  .sg-td { padding: 2px 1px; }
+}
+@media (max-width: 430px) {
+  .sg { --sg-name: 108px; }
+  .sg-pname { font-size: 11.5px; }
+  .sg-cell { font-size: 10px; letter-spacing: -0.05em; }
+}
+@media (max-width: 380px) {
+  .sg-fit { font-size: 11px; letter-spacing: -0.03em; }
+  .sg-cell { font-size: 9.5px; }
 }
 /* Contextual sheet: a bottom sheet on phones, a side panel on wider screens. */
 .sheet-layer { position: fixed; inset: 0; z-index: 50; }
@@ -511,24 +572,22 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 .opt[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .ok { color: var(--good); font-weight: 700; }
 .pos-toggles { display: inline-flex; gap: 2px; }
+/* My Roster table, desktop (owner request 2026-12-03): Status sits right after Eligible; the Eligible column is only as wide as its buttons so the gap before Games next week is
+   not left over, and the Games next week numbers (and their heading) are centered. Phones place these cells by grid area (below), so none of this applies there. */
+@media (min-width: 601px) {
+  .roster-table .r-elig-h, .roster-table td.r-elig { width: 1%; white-space: nowrap; }
+  .roster-table .r-games-h, .roster-table td.r-games { text-align: center; }
+}
 .pos-toggles button { border: 1px solid var(--border); background: var(--surface); border-radius: 4px; font-size: 11px; font-weight: 700; padding: 1px 5px; color: var(--muted); }
 .pos-toggles button[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: #fff; }
-.usable-label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.usable-label b { color: var(--text); font-weight: 600; }
-.usable-label-text { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.3; }
-.infotip { position: relative; display: inline-flex; }
-.info-btn {
-  width: 16px; height: 16px; border-radius: 50%; border: 1px solid var(--muted); background: var(--surface); color: var(--muted);
-  font: italic 700 10px/1 Georgia, serif; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+/* Desktop only (owner request 2026-12-03): the position buttons of the My Roster table and the League Settings Daily Lineup Slots are a little larger, all five the same size
+   per page. The roster table is sized by its content, so its five buttons (24px + 2px gaps = 128px) keep the group exactly as wide as before (128.2px) and grow in height and
+   type only, so no column moves; Daily Lineup Slots has spare room and gets wider buttons. Phones and touch screens keep their own sizes below. */
+@media (min-width: 601px) and (pointer: fine) {
+  .roster-table .pos-toggles button, .slot-row .pos-toggles button { box-sizing: border-box; height: 26px; padding: 0; }
+  .roster-table .pos-toggles button { width: 24px; font-size: 12px; }
+  .slot-row .pos-toggles button { width: 32px; font-size: 13px; }
 }
-.info-btn:hover, .info-btn[aria-expanded='true'] { border-color: var(--accent); color: var(--accent); }
-.infotip-pop {
-  position: absolute; top: calc(100% + 6px); right: -6px; z-index: 30; width: min(290px, 80vw);
-  display: grid; gap: 6px; padding: 10px 12px; text-align: left; white-space: normal;
-  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: 0 8px 24px rgb(0 0 0 / 15%); font-size: 12px; line-height: 1.45; font-weight: 400;
-}
-
 /* Trades */
 .trade-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
 @media (max-width: 760px) { .trade-grid { grid-template-columns: 1fr; } }
@@ -536,10 +595,122 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 .check-row:last-child { border-bottom: 0; }
 .check-row.dropped .name { text-decoration: line-through; color: var(--muted); }
 .check-row .name { flex: 1; }
+/* Period selector (every Games Optimizer tab, 2026-12-03): the original gray container, a touch darker for contrast; the original selected / unselected buttons. */
+.periodbar .segmented { background: #e4e8ee; }
+.periodbar:has(+ .trade-lab) { margin-bottom: 12px; }
+/* Trade Lab redesign (2026-12-03): a builder (Drop from your roster, Add from search) and a results view (summary, Games in Your Lineup, Projected Production). */
+.tl-top { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 12px 14px; display: grid; gap: 10px; }
+.tl-top-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tl-top-head h2 { margin: 0 auto 0 0; font-size: 20px; letter-spacing: -0.01em; }
+.tl-top-actions { display: flex; gap: 8px; }
+@media (max-width: 480px) { .tl-top-head h2 { font-size: 18px; } .tl-top-actions { gap: 6px; margin-left: auto; } .tl-top-actions .btn.small { padding: 5px 9px; white-space: nowrap; } }
+.tl-lead { margin: 0; color: var(--muted); font-size: 14px; }
+.tl-build-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+@media (max-width: 760px) { .tl-build-grid { grid-template-columns: 1fr; gap: 10px; } }
+.tl-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 10px 12px 12px; display: grid; gap: 6px; min-width: 0; }
+.tl-card-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tl-card-head h3 { margin: 0 auto 0 0; font-size: 15px; }
+.tl-drop { border-top: 3px solid var(--bad); }
+.tl-add { border-top: 3px solid var(--good); }
+.tl-roster { display: grid; gap: 3px; }
+.tl-roster .check-row { border: 1px solid var(--border); border-radius: 8px; padding: 0 10px; height: 40px; min-height: 40px; background: var(--surface); cursor: pointer; }
+.tl-roster .check-row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tl-roster .icon-btn { align-self: stretch; padding: 0 8px; margin-right: -6px; line-height: 1; }
+.tl-roster .check-row:last-child { border-bottom: 1px solid var(--border); }
+.tl-roster .check-row input[type='checkbox'] { width: 20px; height: 20px; accent-color: var(--bad); flex: none; }
+.tl-roster .check-row.dropped { background: var(--bad-soft); border-color: var(--bad); }
+.tl-roster .check-row.dropped .name { text-decoration: none; color: var(--text); font-weight: 600; }
+.tl-roster .check-row.added { background: var(--good-soft); border-color: var(--good); cursor: default; }
+.tl-add-body { display: grid; gap: 8px; }
+.tl-add .search { flex: none; }
+.tl-cta { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 -2px 10px rgb(15 23 42 / 8%); }
+.tl-cta-text { font-size: 14px; }
+.tl-simulate { font-size: 16px; font-weight: 700; padding: 10px 22px; min-height: 44px; margin-left: auto; }
+@media (max-width: 480px) { .tl-simulate { width: 100%; } }
+.trade-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px; align-items: stretch; }
+.ts-side { border-radius: 8px; padding: 6px 12px; display: grid; gap: 2px; align-content: start; min-width: 0; }
+.ts-out { background: var(--bad-soft); }
+.ts-in { background: var(--good-soft); }
+.ts-label { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.ts-out .ts-label { color: var(--bad); }
+.ts-in .ts-label { color: var(--good); }
+.ts-player { overflow-wrap: anywhere; }
+.ts-arrow { align-self: center; font-size: 20px; color: var(--muted); }
+@media (max-width: 560px) { .trade-summary { grid-template-columns: 1fr; gap: 2px; } .ts-arrow { justify-self: center; transform: rotate(90deg); line-height: 1; font-size: 18px; } }
+.tl-lineup { gap: 8px; }
+.lu-compare { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.lu-stat { background: var(--surface-2); border-radius: 10px; padding: 6px 10px 7px; display: grid; gap: 0; text-align: center; }
+.lu-stat-label { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.lu-stat b { font-size: 30px; line-height: 1.05; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.lu-change.up { background: var(--good-soft); } .lu-change.up b { color: var(--good); }
+.lu-change.down { background: var(--bad-soft); } .lu-change.down b { color: var(--bad); }
+.tl-lineup-note { margin-top: -2px; }
+.trade-lineup-table th:first-child, .trade-lineup-table td:first-child { white-space: normal; }
+.trade-lineup-table td.n, .trade-lineup-table th.n { text-align: right; }
+@media (max-width: 400px) { table.team-table th, table.team-table td { padding-left: 6px; padding-right: 6px; } } /* the Schedules table keeps its columns, with whole-word headings, on a 360px phone (CI fonts are wider than local ones) */
+@media (max-width: 400px) { .trade-lineup-table th, .trade-lineup-table td { padding-left: 6px; padding-right: 6px; } }
+.impact-basis { margin-top: -4px; }
+/* Toggle on the left, the Custom day count to its right on the same row ("Last" above the input, "Days" beside it). The row reserves the stacked control's height, so choosing Custom never moves the page. */
+.impact-controls { display: flex; align-items: flex-end; gap: 8px; min-height: 50px; }
+/* The toggle never wraps or resizes: nowrap labels, and each button is as wide as its bold (selected) label so picking a basis does not change its width; the day-count control is the part that gives way. */
+.impact-window { flex: none; display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.impact-window button { display: inline-flex; flex-direction: column; align-items: center; white-space: nowrap; border: 0; background: transparent; color: inherit; font: inherit; font-size: 13px; padding: 4px 11px; cursor: pointer; min-height: 32px; justify-content: center; }
+.impact-window button::after { content: attr(data-label); font-weight: 600; height: 0; overflow: hidden; visibility: hidden; }
+.impact-window button + button { border-left: 1px solid var(--border); }
+.impact-window button.on { background: var(--accent); color: #fff; font-weight: 600; }
+.impact-custom { flex: 0 1 auto; min-width: 0; display: grid; grid-template-columns: minmax(34px, 3.2em) auto; grid-template-rows: auto auto; column-gap: 5px; align-items: center; color: var(--muted); white-space: nowrap; }
+.impact-custom-last { grid-column: 1; grid-row: 1; text-align: center; line-height: 1.1; }
+.impact-custom input { grid-column: 1; grid-row: 2; width: 100%; min-width: 0; box-sizing: border-box; min-height: 32px; padding: 2px 4px; text-align: center; font: inherit; font-size: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+.impact-custom input[aria-invalid='true'] { border-color: var(--bad); }
+.impact-custom-days { grid-column: 2; grid-row: 2; }
+/* Desktop: the Custom day count has its own reserved slot to the right of the toggle (empty until Custom is chosen), so the toggle never moves; on a phone the slot takes no room (it wraps with the toggle). */
+.impact-custom-slot { display: contents; }
+@media (min-width: 601px) { .impact-custom-slot { display: block; flex: none; width: 76px; align-self: flex-end; } }
+@media (max-width: 400px) {
+  .impact-controls { gap: 6px; }
+  .impact-window button { padding: 4px 6px; font-size: 12px; }
+  .impact-basis { min-height: 54px; } /* Custom's longer basis line wraps to a third line on a phone: reserve it so switching bases never moves the page */
+  .impact-custom { column-gap: 4px; }
+}
+.pp-body { display: grid; gap: 6px; }
+.pp-stale { opacity: 0.5; pointer-events: none; }
+.pp-rows { display: grid; }
+.pp-row { padding: 8px 0; border-top: 1px solid var(--border); display: grid; gap: 6px; }
+.pp-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.pp-cat { font-weight: 700; font-size: 15px; }
+.pp-net { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.pp-sides { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
+.pp-side { border-radius: 8px; padding: 5px 10px; display: grid; gap: 3px; align-content: start; min-width: 0; }
+.pp-out { background: var(--bad-soft); }
+.pp-in { background: var(--good-soft); }
+.pp-total { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.pp-total b { font-size: 17px; font-variant-numeric: tabular-nums; }
+.pp-side-label { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.pp-out .pp-side-label { color: var(--bad); }
+.pp-in .pp-side-label { color: var(--good); }
+.pp-lines { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; font-size: 12px; }
+.pp-line { display: flex; justify-content: space-between; gap: 8px; min-width: 0; }
+.pp-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pp-calc { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 480px) { .pp-line { flex-direction: column; gap: 0; } .pp-side { padding: 6px 8px; } .pp-net { font-size: 20px; } .lu-stat b { font-size: 26px; } }
+.pp-note { margin-top: 2px; }
+.impact-even { color: var(--muted); font-weight: 600; }
 
 /* Modal */
 .backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 40%); z-index: 50; display: flex; justify-content: center; align-items: flex-start; padding: 40px 12px; overflow-y: auto; }
 .modal { width: min(720px, 100%); }
+.backdrop.confirm-backdrop { align-items: center; padding: 16px; }
+.confirm-modal { width: min(440px, 100%); padding: 24px 24px 20px; border-radius: 14px; box-shadow: 0 18px 48px rgb(15 23 42 / 28%), 0 2px 8px rgb(15 23 42 / 12%); }
+.confirm-body { display: flex; align-items: flex-start; gap: 16px; }
+.confirm-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 50%; background: var(--bad-soft); color: var(--bad); }
+.confirm-text { min-width: 0; }
+.confirm-title { margin: 2px 0 6px; padding: 0; font-size: 18px; font-weight: 700; line-height: 1.25; letter-spacing: -0.01em; }
+.confirm-msg { margin: 0; font-size: 14.5px; line-height: 1.5; color: var(--muted); }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
+.confirm-actions .btn { min-height: 42px; min-width: 110px; padding: 0 18px; border-radius: 10px; font-size: 14.5px; font-weight: 600; }
+@media (max-width: 480px) { .confirm-modal { padding: 20px 18px 18px; } .confirm-body { gap: 12px; } .confirm-icon { width: 40px; height: 40px; } .confirm-actions .btn { flex: 1 1 0; min-width: 0; } }
+.btn.danger { background: var(--bad); border-color: var(--bad); color: #fff; box-shadow: 0 1px 2px rgb(194 65 12 / 30%); }
+.btn.danger:hover { filter: brightness(1.08); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
 .field { display: grid; gap: 4px; }
 .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
@@ -571,8 +742,11 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
 
 @media (max-width: 600px) {
   main { padding: 12px; }
-  .brand { font-size: 14px; }
+  .brand { --mark: 32px; }
   .team-cell .muted { display: none; }
+  table.team-table th.sortable .hw { display: inline-block; max-width: min-content; white-space: normal; } /* Light-Night Games and the round headings: two lines on phones in every period (2026-12-07); breaks only at spaces */
+  table.team-table th.sortable .hw-w { white-space: nowrap; }
+  table.team-table thead th, table.team-table thead th.sticky { text-align: center; } /* Schedules column headings centered on phones so a two-line heading is balanced (2026-12-07); the data cells keep their alignment */
   table.team-table.next-week th.sortable { white-space: normal; } /* Next Week's team schedule headers wrap so the table fits a phone (also in the persistent header copy) */
   .lgrid .sticky { min-width: 128px; max-width: 150px; white-space: normal; }
   th, td { padding: 6px 8px; }
@@ -603,9 +777,15 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
   .review-row .opts { grid-column: 2 / -1; }
 
   .roster-table thead { display: none; }
+  /* Phones (2026-12-01): one header row, Add Players and Clear Roster at the left and View Lineup at the right. The "Roster" title is kept for screen readers but not drawn:
+     the tab right above already reads "My Roster 17". A player row is also a little tighter (6px above and below, 3px between its lines). */
+  .roster-head { padding: 8px 12px; gap: 6px; flex-wrap: nowrap; }
+  .roster-head h2 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  .roster-head .roster-actions { margin-left: 0; gap: 6px; flex-wrap: nowrap; }
+  .roster-head .roster-actions .btn, .roster-head .clear-roster-btn, .roster-head .roster-lineup-btn { padding-left: 10px; padding-right: 10px; font-size: 13px; white-space: nowrap; }
   .roster-table tbody tr:not(.missing) {
-    display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-areas: 'name team games games' 'elig elig status remove';
-    align-items: center; gap: 4px 8px; padding: 8px 4px 8px 10px; border-bottom: 1px solid var(--border);
+    display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-areas: 'name team games games' 'elig elig status remove' 'rater rater rater rater';
+    align-items: center; gap: 3px 8px; padding: 6px 4px 6px 10px; border-bottom: 1px solid var(--border);
   }
   .roster-table tbody tr:not(.missing) td { border: 0; padding: 0; }
   .roster-table .r-name { grid-area: name; white-space: normal; font-weight: 600; }
@@ -615,6 +795,21 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
   .roster-table .r-elig { grid-area: elig; white-space: normal; }
   .roster-table .r-status { grid-area: status; justify-self: end; }
   .roster-table .r-remove { grid-area: remove; }
+  /* Player Rater (2026-11-29): one compact line per player instead of five columns. */
+  .roster-table .r-pr { display: none; }
+  .roster-table .r-rater { grid-area: rater; display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 11px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+  .roster-table .r-rater > span { white-space: nowrap; }
+  /* 2026-12-02: bold labels, regular values. Bold labels and ROST are wider, so the font steps down (11px; 10.5px at 360px) to buy the gap (8px; 5px at 360px); the CI browser renders wider than local, so the line keeps about 30px spare there. It must stay on one row at 402, 390 and 360px. */
+  .roster-table .r-rater .r-lbl { font-weight: 700; }
+}
+/* iPhone widths and narrower (2026-12-01): sized to still fit one row with a wide fallback font (DejaVu Sans, what the CI runner draws), so it has room to spare with SF Pro. */
+@media (max-width: 430px) {
+  .roster-head { padding-left: 10px; padding-right: 10px; gap: 4px; }
+  .roster-head .roster-actions { gap: 4px; }
+  .roster-head .roster-actions .btn, .roster-head .clear-roster-btn, .roster-head .roster-lineup-btn { padding-left: 7px; padding-right: 7px; font-size: 12px; }
+}
+@media (max-width: 380px) {
+  .roster-head .roster-actions .btn, .roster-head .clear-roster-btn, .roster-head .roster-lineup-btn { padding-left: 6px; padding-right: 6px; font-size: 11.5px; }
 }
 /* Very narrow phones (≤ 340px): the Games Optimizer tabs still fit on one line. */
 @media (max-width: 340px) {
@@ -626,8 +821,8 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
   .area { min-height: 40px; }
   .sort-basis-btn, .sort-basis-item { min-height: 36px; }
   .clear-roster-btn { min-height: 36px; }
-  .star, .info-btn { position: relative; }
-  .star::after, .info-btn::after { content: ''; position: absolute; inset: -12px; }
+  .star { position: relative; }
+  .star::after { content: ''; position: absolute; inset: -12px; }
   .icon-btn { min-width: 40px; min-height: 40px; display: inline-flex; align-items: center; justify-content: center; }
   .pos-toggles { gap: 4px; }
   .pos-toggles button { min-width: 32px; min-height: 34px; font-size: 12px; padding: 2px 6px; }
@@ -650,7 +845,7 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
 
 
 /* Player Evaluator (first prototype; layout expected to change after review) */
-/* Navigation: three product areas (Games Optimizer, Player Normalizer, My Team; 2026-11-26); the selected
+/* Navigation: three product areas (Games Optimizer, Stats Normalizer, My Team; 2026-11-26); the selected
    area's destinations are the tab row beneath. */
 .tabbar .area-row { display: flex; align-items: center; gap: 12px; padding-top: 6px; }
 .areas { display: flex; gap: 4px; margin-right: auto; min-width: 0; }
@@ -664,7 +859,6 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
 .evaluator { gap: 12px; }
 .eval-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 4px 12px; }
 .eval-title { font-size: 18px; margin: 0; }
-.eval-sub { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
 .bench { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 10px 14px; }
 .bench-value { display: flex; align-items: center; gap: 8px; font-size: 15px; }
 .bench-value b { font-size: 17px; }
@@ -685,9 +879,20 @@ input[aria-invalid='true'] { border-color: var(--bad); }
 .ev-cell b { display: block; font-weight: 700; }
 .ev-actual { display: block; font-size: 11px; color: var(--muted); }
 .ev-reason { color: var(--muted); font-size: 12px; white-space: normal; }
-.ev-remove { margin-left: auto; padding: 0 4px; font-size: 12px; }
+.ev-remove { margin-left: auto; padding: 0 2px; font-size: 12px; }
+/* Pin toggle (2026-11-30): floats at the bottom-right of the Player cell, over its empty corner, so the column's width and name wrapping don't change. */
+.eval-table tbody th.sticky .ev-pin { position: absolute; right: 1px; bottom: 1px; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; background: none; color: var(--muted); opacity: 0.55; border-radius: 4px; }
+.eval-table tbody th.sticky .ev-pin:hover, .eval-table tbody th.sticky .ev-pin:focus-visible { opacity: 1; color: var(--accent); }
+.eval-table tbody th.sticky .ev-pin.on { opacity: 1; color: var(--accent); }
+@media (pointer: coarse) { .eval-table tbody th.sticky .ev-pin { width: 30px; height: 30px; } }
+/* Pinned rows sit in their own tbody above the rest, in the same columns; a thicker line below them marks where the list begins. */
+.eval-table tbody.pinned-rows > tr:last-child > * { border-bottom: 3px solid #b3bac7; } /* muted gray, thicker than the 1px row lines; only under the bottom pinned row (2026-11-30) */
+/* Stat group dividers (2026-11-30): a thin line where the goalie stats and the Research columns start; same weight as the row lines. */
+.eval-table th.grp-start, .eval-table td.grp-start { border-left: 1px solid var(--border); }
 .eval-table .group-row td { background: var(--surface-2); font-size: 11px; font-weight: 700; color: var(--muted); padding: 4px 10px; }
 .eval-table tr.roster-row > * { background: var(--roster-row); }
+/* My Players (2026-11-30): the reverse of Player Rankings. Your players stay white; comparison players (and any other skater pinned there) get the blue shading. */
+.eval-table tr.cmp-row > * { background: var(--roster-row); }
 .eval-foot { display: grid; gap: 8px; padding: 10px 14px 12px; border-top: 1px solid var(--border); }
 .ev-search { flex: none; max-width: 360px; }
 /* Comparison controls (2026-11-26): one row under the stat groups, above the table; Clear sits to the right. */
@@ -715,6 +920,9 @@ input[aria-invalid='true'] { border-color: var(--bad); }
 .sort-basis-item:hover { background: var(--surface-2); }
 .sort-basis-item[aria-checked='true'] { color: var(--accent); font-weight: 700; }
 .sort-basis-check { display: inline-block; width: 12px; text-align: center; }
+/* Stat Display sits directly above Sort by (2026-11-30); the two labels share a width so the dropdowns line up. */
+.ev-menus { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.ev-menus .sort-basis-label { min-width: 54px; }
 .ev-legend { margin: 0; }
 .rank-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 16px; border-bottom: 1px solid var(--border); }
 .rank-controls .field { gap: 2px; }
@@ -732,13 +940,13 @@ input[aria-invalid='true'] { border-color: var(--bad); }
   /* The My Team mark sits on the button's corner on phones, so the two-line labels keep their width. */
   .area { position: relative; }
   .area .needs-mark { position: absolute; top: -7px; right: -7px; margin: 0; box-shadow: 0 0 0 2px var(--surface); }
+  .areas .area:last-child .needs-mark { right: -3px; } /* Settings is the last area: keep its mark on screen at 360px */
   .eval-table th, .eval-table td { padding: 6px 6px; }
   .eval-table tbody th.sticky { white-space: normal; min-width: 112px; max-width: 132px; font-size: 13px; }
   .eval-table .ev-name { display: block; }
   .eval-table .ev-name > * { vertical-align: middle; }
   .eval-table .ev-name .mine-dot { margin-right: 4px; }
-  .eval-table .ev-name .badge { margin-left: 4px; }
-  .eval-table .ev-remove { float: right; min-width: 32px; min-height: 32px; margin: -6px -4px 0 0; }
+  .eval-table .ev-remove { float: right; min-width: 26px; min-height: 32px; margin: -6px 0 0 0; padding: 0 3px 0 0; display: inline-flex; align-items: center; justify-content: flex-end; }
   .bench { padding: 10px 12px; }
   .bench-controls { width: 100%; }
   .bench-controls select { flex: 1 1 auto; max-width: none; }
@@ -762,6 +970,10 @@ input[aria-invalid='true'] { border-color: var(--bad); }
    scrolls only sideways; a page-sticky copy of the header follows it with a scroll-driven animation. */
 .sh { position: relative; }
 .sh-scroll { overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: none; }
+/* A header without controls passes touches and the wheel to the scroller under it (Schedule, 2026-11-28). */
+.sh-pass .sh-head { pointer-events: none; }
+/* The header strip is its own layer: it takes vertical pans natively and hands sideways ones to JavaScript, which scrolls the table (swipeForward.ts, 2026-12-01). */
+.sh-head { touch-action: pan-y; }
 .sh-head { display: none; }
 @supports (animation-timeline: scroll()) {
   .sh-head { display: block; position: sticky; top: var(--sh-top, 0px); height: var(--sh-h, 0px); margin-bottom: calc(-1 * var(--sh-h, 0px)); z-index: 6; }
@@ -774,3 +986,266 @@ input[aria-invalid='true'] { border-color: var(--bad); }
 }
 @keyframes sh-slide { from { transform: translateX(0); } to { transform: translateX(calc(-1 * var(--sh-max, 0px))); } }
 @keyframes sh-hold { from { transform: translateX(0); } to { transform: translateX(var(--sh-max, 0px)); } }
+
+/* League Settings: scoring categories, two compact columns (2026-11-28). */
+.cat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 16px; }
+.cat-grid fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.cat-grid legend { font-weight: 600; font-size: 13px; padding: 0; margin-bottom: 4px; }
+.cat-check { display: flex; align-items: center; gap: 6px; font-size: 15px; padding: 2px 0; line-height: 1.3; }
+.cat-check input { width: 16px; height: 16px; margin: 0; flex: none; }
+
+/* Team Schedule redesign (2026-11-28): the schedule starts near the top of the screen. */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.tabpanel { display: contents; }
+/* Period summary: one compact strip with the headline, the facts and the Team Schedule / Set Lineup switcher. */
+.lu-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 16px; padding: 10px 14px; }
+.lu-summary-text { min-width: 0; }
+.lu-summary .panel-head.lu-summary-head { padding: 0; border-bottom: 0; }
+/* The numbers ("49 of 56") are large and bold; the rest of the headline is bold at the normal size (2026-11-28). */
+.lu-summary-head h2 { font-size: 14px; font-weight: 600; line-height: 1.3; }
+.lu-big { font-size: 19px; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.lu-summary .lu-facts { margin-top: 2px; }
+.lu-summary .plan-views { justify-self: end; }
+/* A shorter Team Schedule / Set Lineup switcher (2026-11-28): 32px buttons (the general touch minimum is 40px),
+   still full-width halves on phones. */
+.lu-summary .plan-views { padding: 2px; }
+.lu-summary .plan-views button { padding: 4px 14px; min-height: 32px; line-height: 1.2; }
+.lu-summary .lu-manual-bar { grid-column: 1 / -1; }
+/* Period choices (e.g. playoff rounds) as one row of compact tiles. */
+.cards-compact { grid-template-columns: repeat(auto-fit, minmax(120px, 170px)); gap: 8px; }
+.cards-compact .card { padding: 6px 10px 8px; }
+.cards-compact .label { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cards-compact .big { font-size: 17px; line-height: 1.2; white-space: nowrap; }
+.cards-compact .big small { font-size: 12px; }
+.cards-compact .meter { margin-top: 4px; }
+@media (min-width: 601px) {
+  .topbar > .topbar-inner { display: flex; align-items: center; flex-wrap: wrap; column-gap: 12px; padding-bottom: 6px; }
+  .topbar .brand { margin-right: 0; }
+}
+@media (min-width: 900px) {
+  /* Desktop: wider, larger grid that hugs its content instead of an empty full-width panel. */
+  .sg { --sg-name: 220px; --sg-col: 64px; }
+  .sg.sg-many { --sg-col: 54px; }
+  .sg-panel { width: fit-content; max-width: 100%; }
+  .sg-cell { font-size: 13px; min-height: 36px; }
+  .sg-pname { font-size: 14px; }
+  .sg-dn { font-size: 16px; }
+  .sg-fit { font-size: 14px; }
+}
+@media (max-width: 600px) {
+  /* Period bar on one line. */
+  .periodbar { margin-bottom: 10px; }
+  .period-modes { gap: 6px 10px; }
+  .mode-toggle { flex-wrap: nowrap; }
+  .mode-toggle button { padding: 6px 10px; }
+  .lu-summary { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 10px 12px; }
+  .lu-summary .plan-views { justify-self: stretch; display: grid; grid-template-columns: 1fr 1fr; }
+  .lu-summary .plan-views button { min-width: 0; }
+  .cards-compact { grid-template-columns: repeat(auto-fit, minmax(72px, 1fr)); gap: 6px; }
+  .cards-compact .card { padding: 6px 8px 7px; }
+  .cards-compact .big { font-size: 16px; }
+  /* The grid runs edge to edge. */
+  .sg-panel { margin-inline: -12px; border-radius: 0; border-left: 0; border-right: 0; box-shadow: none; }
+  .sg-panel-body { padding: 0; }
+  .sg-panel-body .sg-name { padding-left: 8px; }
+}
+@media (max-width: 420px) {
+  .mode-toggle button { padding: 6px 8px; font-size: 13px; }
+  /* Keeps the headline on one row with three-digit playoff totals ("310 of 350"). */
+  .lu-summary-head h2 { font-size: 13px; }
+  .lu-big { font-size: 18px; }
+}
+/* On the Lineup tab the period tiles (with each round's totals) already select the round, so the period
+   bar's round selector isn't repeated there; the date range stays. Other tabs keep the selector. */
+.periodbar:has(~ .stack > .cards-compact) .period-controls > [aria-label='Date range'] { display: none; }
+
+/* Positioned descendants can't widen the page (2026-11-28): the scrollers of StickyHeadTable are containing blocks,
+   so absolutely positioned content inside a table (e.g. screen-reader labels in far-right header cells) is clipped
+   by the scroller instead of extending the document. Without this, iOS Safari widened the layout viewport to the
+   grid's full width and zoomed out (gray space on the right in Playoffs and Custom). */
+.sh-scroll, .sh-clip { position: relative; }
+
+/* Trade Lab, compact (2026-11-28): one-line "In Lineup / Scheduled · <period>" label, tighter panels and rows
+   (40px rows keep the ✕ and checkboxes at the 40px touch minimum). */
+
+/* Stats Normalizer header, compact (2026-11-28). */
+.evaluator { gap: 10px; }
+.eval-title { font-size: 17px; line-height: 1.2; }
+.bench-pick { display: inline-flex; align-items: center; gap: 8px; }
+.evaluator .panel-head { padding: 8px 12px; gap: 6px 10px; }
+.evaluator .panel-head.no-rule { padding-bottom: 2px; }
+.evaluator .panel-head.no-rule + .rank-controls { padding-top: 6px; }
+/* Desktop: the view toggle (All / Scoring / ...) comes first, so its All lines up with All in the position toggle below; the Display / Sort by menus follow it. Phones keep the menus first. */
+@media (min-width: 601px) { .evaluator .panel-head.no-rule > .segmented[aria-label='Stat group'] { order: -1; } }
+.evaluator .rank-controls { padding: 6px 12px 8px; }
+.field.min-gp { display: flex; align-items: center; gap: 6px; }
+.evaluator .segmented { padding: 2px; }
+.evaluator .segmented button { padding: 4px 11px; min-height: 32px; line-height: 1.2; }
+@media (max-width: 600px) {
+  .bench { padding: 8px 12px; gap: 6px; }
+  .bench-value { font-size: 14px; }
+  .bench-value b { font-size: 16px; }
+  /* Benchmark and Season side by side, each with its label above. */
+  .bench-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 10px; width: 100%; }
+  .bench-pick, .bench-season { display: grid; gap: 2px; flex: none; min-width: 0; }
+  .bench-controls .bench-pick label, .bench-season label { min-width: 0; font-size: 11px; }
+  .bench-controls select { width: 100%; padding: 4px 8px; font-size: 14px; }
+  .bench-custom { grid-column: 1 / -1; }
+  .evaluator .segmented button { padding: 4px 8px; font-size: 13px; }
+}
+/* Five stat groups since Research (2026-11-29): they stay on one line at 360px. */
+@media (max-width: 400px) {
+  .evaluator .segmented button { padding: 4px 6px; }
+}
+
+/* Player Rater columns (2026-11-29). My Roster: the phone line is hidden on wider screens. */
+@media (min-width: 601px) { .roster-table .r-rater { display: none; } }
+.roster-table th.r-pr, .roster-table td.r-pr { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.rater-foot { margin: 0; padding: 8px 14px; }
+@media (max-width: 380px) {
+  .roster-table .r-rater { gap: 2px 5px; font-size: 10.5px; }
+}
+
+/* None benchmark (2026-11-29): the raw value as one bold black number. */
+.eval-table .ev-raw b { font-weight: 700; color: var(--text); }
+/* Benchmark and Season selects: smaller text to match the surrounding controls (2026-11-29). Phones 14px (owner request
+   2026-11-29, replacing the 16px iOS no-zoom guard: iOS Safari may zoom the page slightly when a select under 16px is focused). */
+.bench-controls select { font-size: 13px; }
+@media (pointer: coarse) { .bench-controls select { min-height: 36px; } }
+@media (max-width: 600px) {
+  .bench-controls select { font-size: 14px; }
+}
+/* Player column widths (2026-11-29), set per table from measured name widths (name, then position · team):
+   My Players from fantasy-rostered skaters, Player Rankings from every listed skater and goalie. Widths
+   include the cell padding, which is trimmed (left 5px / right 2px on phones, 8px / 6px on desktop) so the
+   name area keeps its width: phones 116px (My Players) / 118px (Rankings), desktop 128px / 132px. Rare long
+   names wrap. The ✕ on comparison rows keeps its place and has less empty space around it. */
+.eval-table:not(.rank-table) tbody th.sticky { white-space: normal; width: 142px; min-width: 142px; max-width: 142px; padding-left: 8px; padding-right: 6px; }
+.eval-table.rank-table tbody th.sticky { white-space: normal; width: 146px; min-width: 146px; max-width: 146px; padding-left: 8px; padding-right: 6px; }
+@media (max-width: 600px) {
+  .eval-table:not(.rank-table) tbody th.sticky { width: 123px; min-width: 123px; max-width: 123px; padding-left: 5px; padding-right: 2px; }
+  .eval-table.rank-table tbody th.sticky { width: 125px; min-width: 125px; max-width: 125px; padding-left: 5px; padding-right: 2px; }
+}
+/* League Settings (2026-12-01): what is incomplete is named in a short note and its fields are outlined in the same amber as the "!". */
+.needs-note { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 12px; padding: 8px 10px; border-radius: 8px; background: #fdf3e3; border: 1px solid #e8c48a; font-size: 13px; }
+.needs-note .needs-mark { margin: 1px 0 0; }
+.needs-hint { font-size: 12px; font-weight: 400; color: #92400e; }
+input.needs-fill, .slot-row input.needs-fill { border-color: #b45309; box-shadow: 0 0 0 1px #b45309; }
+.slot-row span.needs-fill { outline: 1px solid #b45309; outline-offset: 2px; border-radius: 6px; }
+.cat-grid.needs-fill { outline: 1px solid #b45309; outline-offset: 6px; border-radius: 6px; margin: 8px 6px; }
+/* League Settings (2026-12-01): the one Save sits in a bar pinned to the bottom of the viewport while the page is open; the playoff dates are defaults to review (blue, not the amber of missing fields). */
+.settings-actions { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); background: var(--surface); border-top: 1px solid var(--border); border-radius: 0 0 var(--radius) var(--radius); box-shadow: 0 -4px 12px rgb(15 23 42 / 8%); }
+.settings-actions-note { margin-right: auto; font-size: 12px; font-weight: 600; color: #92400e; min-width: 0; }
+.review-badge { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; background: #e0efff; color: #0b4f99; font-size: 11px; font-weight: 700; vertical-align: 2px; }
+.review-note { margin: 0 0 8px; padding: 8px 10px; border-radius: 8px; background: #eef6ff; border: 1px solid #b6d4f5; border-left: 4px solid var(--accent); font-size: 13px; }
+.settings-actions .btn { white-space: nowrap; }
+@media (max-width: 600px) { .settings-actions { flex-wrap: wrap; gap: 6px 8px; padding-top: 8px; padding-left: 12px; padding-right: 12px; } .settings-actions-note { flex: 1 0 100%; } .settings-actions .btn { flex: 0 0 auto; } .settings-actions .btn.primary { flex: 1 1 0; } .settings-actions .btn.ghost { padding-left: 4px; padding-right: 4px; font-size: 13px; } }
+
+/* No focus zoom on iPhone (2026-12-01): iOS Safari zooms the page when a text control under 16px is focused. On touch devices every text input, select, textarea
+   and date input is 16px (this replaces the 12-14px sizes some controls had, and the earlier 14px phone select). Desktop type is unchanged, pinch-zoom is not
+   restricted (no maximum-scale), and heights stay as they were: the vertical padding / line height below take back what the larger text adds. */
+@media (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='file']),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+  /* Same box as before: single-line controls keep their old line box (20px, what 14px text had), the phone round row 17.4px, and the My Roster status select
+     gives its extra text width back from its padding. */
+  input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='file']),
+  select {
+    line-height: 20px;
+  }
+  .period-row input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='file']) { line-height: 17.4px; }
+  .roster-table select { padding-left: 5px; padding-right: 5px; }
+}
+
+/* Daily Lineup Slots on phones (H12, 2026-12-02; one line, revised the same day): the name, count and the five position toggles share one line at 430px and narrower.
+   The toggles keep their tap size (32px wide, 34px tall); the count field is 52px, the name field takes the rest of the line (60px at least) and the ✕ is hidden,
+   because at 360px it does not fit beside them: set a slot's count to 0 instead. Wider screens keep the ✕ and the earlier widths. */
+@media (max-width: 430px) {
+  .slot-row { grid-template-columns: minmax(60px, 1fr) 52px auto; gap: 6px; }
+  .slot-row > .icon-btn { display: none; }
+}
+
+/* Player Card (2026-12-02, redesigned 2026-12-03): an inset card over a dimmed page (not a full-screen sheet). A name that opens it looks like the text it replaces. */
+.name-link { background: none; border: 0; padding: 0; margin: 0; font: inherit; color: inherit; text-align: inherit; cursor: pointer; text-decoration: none; display: inline; }
+.name-link:hover, .name-link:focus-visible { text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 2px; }
+html.card-open, html.card-open body { overflow: hidden; }
+.card-backdrop { padding: 24px 12px; align-items: center; }
+.player-card { width: min(760px, 100%); max-height: calc(100vh - 48px); max-height: calc(100dvh - 48px); display: flex; flex-direction: column; overflow: hidden; border-radius: 14px; }
+.card-head { --rk-w: 128px; display: flex; align-items: flex-start; gap: 10px; padding: 8px 8px 10.2px 14px; flex: none; }
+.card-id { flex: 1 1 auto; min-width: 0; padding-top: 28.1px; } /* centers the whole name / team / positions / ROST group on the POS RK bubble (the group is 64.8px tall, the bubble's centre is 60.5px below the top of the header content) */
+.card-id h2 { font-size: 18px; line-height: 1.2; margin: 0; overflow-wrap: anywhere; }
+.card-sub { display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: 3px; font-size: 13px; color: var(--muted); }
+.card-team { font-weight: 700; color: var(--text); }
+.card-rost { margin-top: 4px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.card-rost b { font-weight: 700; }
+.card-gp { margin-left: 10px; }
+.card-ir { color: #b45309; font-weight: 600; }
+/* Right side: the close control in the corner, the POS RK bubble beneath it with clear space between. */
+.card-rank { flex: none; width: var(--rk-w); display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.card-close { position: relative; flex: none; width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; padding: 0; }
+.card-close::after { content: ''; position: absolute; inset: -5px; } /* a 40px tap target around the 30px control */
+.card-close:hover, .card-close:focus-visible { border-color: var(--accent); color: var(--accent); }
+/* The POS RK bubble: one standard width for every player, sized from the longest real two-position ranking ("LW149, RW148" is 107.5px at 14px bold tabular digits, plus 8px padding each side and a few px of slack for other fonts). One position and two positions are one label row and one rank row (identical height); only three positions may wrap and grow taller. The label never changes size. */
+.card-rk { box-sizing: border-box; width: var(--rk-w); display: flex; flex-direction: column; align-items: center; padding: 4px 8px 5px; border-radius: 10px; background: var(--accent-soft); }
+.card-rk-l { font-size: 10px; line-height: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); }
+.card-rk-v { font-size: 20px; line-height: 24px; height: 24px; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; display: flex; flex-wrap: nowrap; justify-content: center; align-items: center; column-gap: 0.28em; max-width: 100%; white-space: nowrap; }
+.card-rk-i { white-space: nowrap; }
+.card-rk-v[data-n='2'] { font-size: 14px; }
+.card-rk-v[data-n='3'] { font-size: 11px; line-height: 13px; height: auto; flex-wrap: wrap; }
+.card-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 0 14px 10px; border-bottom: 1px solid var(--border); flex: none; }
+.card-metric { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px 2px; border-radius: 8px; }
+.card-metric-l { font-size: 11px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+.card-metric-v { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.card-note { padding: 18px 14px; color: var(--muted); font-size: 14px; }
+.card-scroll { overflow: auto; flex: 1 1 auto; min-height: 0; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.card-table { border-collapse: separate; border-spacing: 0; font-size: 14px; font-variant-numeric: tabular-nums; }
+.card-table th, .card-table td { padding: 7px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--border); background: var(--surface); }
+.card-table { --card-head-h: 34px; }
+.card-table thead th { position: sticky; top: 0; z-index: 2; box-sizing: border-box; height: var(--card-head-h); font-weight: 600; font-size: 12px; background: var(--surface-2); }
+.card-table tbody th { font-weight: 500; }
+.card-table .card-c-date, .card-table .card-c-opp { position: sticky; z-index: 1; text-align: left; }
+.card-table .card-c-date { left: 0; width: 50px; min-width: 50px; max-width: 50px; }
+.card-table .card-c-opp { left: 50px; min-width: 56px; border-right: 1px solid var(--border); }
+.card-table thead .card-c-date, .card-table thead .card-c-opp { z-index: 3; }
+.card-off th, .card-off td { color: var(--muted); }
+/* SEASON / TOTAL: the first row of the same table, stuck directly under the heading row (same columns, no separate layout). */
+.card-table .card-season-row th, .card-table .card-season-row td { position: sticky; top: var(--card-head-h); z-index: 2; box-sizing: border-box; background: #f6f8fb; font-weight: 700; border-bottom: 1px solid var(--border); }
+.card-table .card-season-row .card-c-label { position: sticky; left: 0; z-index: 3; padding: 0; text-align: center; font-size: 12px; border-right: 1px solid var(--border); }
+/* The label is centred across the Date and Opp columns without adding to their width: its text is out of flow (absolute), so column sizing ignores it. */
+.card-season-row .card-c-label > span { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; white-space: nowrap; }
+.card-table .card-season-row .card-none { font-weight: 500; }
+/* Season values sit out of flow (right-aligned at the cell's padding edge, exactly where the game values end), so they never widen a statistical column: the columns are sized by the headings and the game rows alone. */
+.card-table .card-season-row { height: 35px; }
+.card-table .card-season-row th, .card-table .card-season-row td { height: 35px; }
+.card-season-row td > span { position: absolute; top: 0; bottom: 0; right: 10px; display: flex; align-items: center; white-space: nowrap; }
+.card-none { color: var(--muted); }
+@media (max-width: 600px) {
+  .card-backdrop { padding: 12px 10px; padding-top: max(12px, env(safe-area-inset-top)); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .player-card { max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px); }
+  .card-head { padding: 8px 8px 11.4px 12px; gap: 8px; }
+  .card-id h2 { font-size: 17px; }
+  .card-id { padding-top: 28.7px; }
+  .card-metrics { padding: 0 10px 8px; }
+  .card-table th, .card-table td { padding: 7px 8px; }
+  .card-season-row td > span { right: 8px; }
+  .card-table .card-c-date { width: 46px; min-width: 46px; max-width: 46px; }
+  .card-table .card-c-opp { left: 46px; }
+}
+
+/* League Settings section headings (2026-12-02): larger than the input text, one size, weight and colour for Daily Lineup Slots, Adjust Player Position Eligibility, Scoring Categories and Fantasy Playoff Rounds. */
+.settings-page h3 { font-size: 17px; font-weight: 700; color: var(--text); margin: 22px 0 8px; }
+.settings-page h3.elig-head { margin: 22px 0 4px; }
+.settings-page h3.elig-head button { all: unset; cursor: pointer; font: inherit; color: inherit; display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; }
+.settings-page h3.elig-head button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.settings-page h3.elig-head .elig-chev { width: 28px; height: 28px; margin: -4px 0; background: var(--accent-soft, rgba(37, 99, 235, 0.1)); }
+.elig-body { display: grid; gap: 8px; padding: 4px 0 2px; }
+.elig-body .ev-search { max-width: 360px; width: 100%; }
+.elig-body .ev-search input { padding-top: 6px; padding-bottom: 6px; }
+.elig-edit { display: grid; gap: 6px; }
+.elig-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.elig-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.elig-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--border); }
+@media (max-width: 600px) { .elig-body .ev-search { max-width: none; } }

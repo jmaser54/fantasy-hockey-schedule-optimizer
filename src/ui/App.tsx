@@ -1,17 +1,22 @@
+import { DEFAULT_PERIOD_MODE, PERIOD_MODES, periodSelection, roundChosen, shouldApplyTradeLabDefault, shouldRestoreAfterTradeLab, type PeriodMode } from './periodModes.ts';
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { trackTabView } from '../analytics.ts';
-import { takeContactReturn } from '../contact.ts';
+import { pageTitle } from './pageTitle.ts';
+import { applyEligibility } from '../domain/eligibility.ts';
 import { buildPlayerLookup, isStale, loadDataset, type DataStatus } from '../data/load.ts';
-import { dayCount, eachDate, formatRange, formatShort, isValidISODate, easternToday, nextWeek } from '../domain/dates.ts';
+import { dayCount, eachDate, formatRange, formatShort, isValidISODate, easternToday, nextWeek, thisWeek } from '../domain/dates.ts';
 import { expandSeats, freezeOverride, optimizeDates, summarize, type DayResult, type LineupPlayer } from '../domain/optimizer.ts';
 import { isLeagueComplete } from '../domain/league.ts';
+import { describeGaps } from '../domain/setupGaps.ts';
 import { toLineupPlayers } from '../domain/roster.ts';
 import type { ISODate, Player } from '../domain/types.ts';
-import { STORAGE_KEY, deserialize, loadFromStorage, reducer, saveToStorage, setupNeeds } from '../state/appState.ts';
+import { STORAGE_KEY, deserialize, loadFromStorage, reducer, saveToStorage, type Action, leagueSetupGaps, setupNeeds } from '../state/appState.ts';
+import brandMark from '../assets/calendarstick-mark.svg';
 import { Ctx, useApp, type AppCtx, type Window } from './context.ts';
 import { AboutView } from './About.tsx';
 import { EvaluatorView } from './Evaluator.tsx';
 import { ContactForm } from './Contact.tsx';
+import { PlayerCardHost, PlayerCardProvider } from './PlayerCard.tsx';
 import { LineupView } from './Lineup.tsx';
 import { GridView, RankingsView } from './Rankings.tsx';
 import { RosterView } from './Roster.tsx';
@@ -23,7 +28,6 @@ const TABS = [
   { id: 'rankings', label: 'Schedules' },
   { id: 'grid', label: 'Grid' },
   { id: 'lineup', label: 'Lineup' },
-  { id: 'trades', label: 'Trade Lab' },
 ] as const;
 /** Player Evaluator's destinations (no period bar). */
 const EVALUATOR_TABS = [
@@ -35,20 +39,24 @@ const TEAM_TABS = [
   { id: 'roster', label: 'My Roster' },
   { id: 'league-settings', label: 'League Settings' },
 ] as const;
-const ALL_TABS = [...TABS, ...EVALUATOR_TABS, ...TEAM_TABS];
+/** Trade Lab is its own top-level destination (owner decision 2026-12-03); #trades is unchanged. */
+const TRADE_TABS = [{ id: 'trades', label: 'Trade Lab' }] as const;
+const ALL_TABS = [...TABS, ...EVALUATOR_TABS, ...TEAM_TABS, ...TRADE_TABS];
 type TabId = (typeof ALL_TABS)[number]['id'];
 const isEvaluatorTab = (t: TabId) => EVALUATOR_TABS.some((e) => e.id === t);
 const isTeamTab = (t: TabId) => TEAM_TABS.some((e) => e.id === t);
+const isTradeTab = (t: TabId) => TRADE_TABS.some((e) => e.id === t);
 
 /** The product areas (primary navigation), in this order; each shows its own destinations beneath. */
-type AreaId = 'planner' | 'evaluator' | 'team';
-const AREAS: { id: AreaId; label: string; first: TabId }[] = [
+type AreaId = 'planner' | 'evaluator' | 'team' | 'trades';
+export const AREAS: { id: AreaId; label: string; first: TabId }[] = [
   { id: 'planner', label: 'Games Optimizer', first: 'rankings' },
-  { id: 'evaluator', label: 'Player Normalizer', first: 'evaluator' },
-  { id: 'team', label: 'My Team', first: 'roster' },
+  { id: 'evaluator', label: 'Stats Normalizer', first: 'evaluator' },
+  { id: 'trades', label: 'Trade Lab', first: 'trades' },
+  { id: 'team', label: 'Settings', first: 'roster' },
 ];
-const AREA_TABS: Record<AreaId, readonly { id: TabId; label: string }[]> = { planner: TABS, evaluator: EVALUATOR_TABS, team: TEAM_TABS };
-const areaOf = (t: TabId): AreaId => (isEvaluatorTab(t) ? 'evaluator' : isTeamTab(t) ? 'team' : 'planner');
+const AREA_TABS: Record<AreaId, readonly { id: TabId; label: string }[]> = { planner: TABS, evaluator: EVALUATOR_TABS, team: TEAM_TABS, trades: TRADE_TABS };
+const areaOf = (t: TabId): AreaId => (isEvaluatorTab(t) ? 'evaluator' : isTeamTab(t) ? 'team' : isTradeTab(t) ? 'trades' : 'planner');
 
 const isAboutHash = () => globalThis.location?.hash === '#about';
 
@@ -64,7 +72,7 @@ export function App() {
   const [tab, setTab] = useState<TabId>(tabFromHash);
   const [about, setAbout] = useState(isAboutHash);
   const [contactOpen, setContactOpen] = useState(false);
-  const [toastMsg, setToastMsg] = useState<string | null>(() => (takeContactReturn() ? 'Message sent. Thanks for getting in touch!' : (notice ?? null)));
+  const [toastMsg, setToastMsg] = useState<string | null>(notice ?? null);
   const [saveFailed, setSaveFailed] = useState(false);
 
   useEffect(() => {
@@ -103,6 +111,11 @@ export function App() {
     trackTabView(ALL_TABS.find((t) => t.id === tab)!.label);
   }, [tab]);
 
+  // The browser-tab title follows the current destination (About included).
+  useEffect(() => {
+    document.title = pageTitle(about ? 'About' : ALL_TABS.find((t) => t.id === tab)!.label);
+  }, [about, tab]);
+
   // League Settings registers a check here while it has unsaved edits; leaving asks first.
   const leaveGuard = useRef<(() => boolean) | null>(null);
   const tabNow = useRef(tab);
@@ -139,18 +152,26 @@ export function App() {
     setTab(id);
     setAbout(false);
   };
-  useEffect(() => window.scrollTo(0, 0), [about]);
+  // Braces matter: newer browsers return a Promise from scrollTo, and an effect must not return one (React treats it as cleanup).
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [about]);
   // Muted "needs your input" marks on League Settings and Roster (2026-11-26), each cleared only by completing it.
   const needs = setupNeeds(state);
+  // What each "!" is waiting for (2026-12-01): League Settings names its incomplete fields, My Roster says it is empty; the My Team area lists both.
+  const leagueText = needs.league ? `League Settings is incomplete: ${describeGaps(leagueSetupGaps(state))}.` : '';
+  const rosterText = needs.roster ? 'My Roster is empty: add at least one player.' : '';
+  const teamText = [leagueText, rosterText].filter(Boolean).join(' ');
 
   return (
-    <>
+    <PlayerCardProvider>
       <header className="topbar">
         <div className="topbar-inner">
+          {/* Approved CalendarStick V1 logo (vector, brand/calendarstick-v1.svg; this is its tight crop) beside the name in the site's own font. */}
           <div className="brand">
-            Playoff <span>Planner</span>
+            <img src={brandMark} alt="" width={41} height={36} />
+            <span>Playoff Planner</span>
           </div>
-          <p className="tagline">Plan your next week — and your playoff run. Add your roster to see the best moves for your team.</p>
         </div>
       </header>
       <div className="tabbar">
@@ -161,6 +182,8 @@ export function App() {
                 key={a.id}
                 type="button"
                 className="area"
+                title={a.id === 'team' && teamText ? teamText : undefined}
+                aria-describedby={a.id === 'team' && teamText ? 'needs-team' : undefined}
                 aria-current={area === a.id ? 'true' : undefined}
                 onClick={() => area !== a.id && go(lastTab.current[a.id] ?? a.first)}
               >
@@ -169,11 +192,12 @@ export function App() {
               </button>
             ))}
           </nav>
-          <span id="needs-input" hidden>
-            Needs your input
-          </span>
+          <span id="needs-team" hidden>{teamText}</span>
+          <span id="needs-league" hidden>{leagueText}</span>
+          <span id="needs-roster" hidden>{rosterText}</span>
         </div>
-        <div className="topbar-inner tabbar-row">
+        {/* An area with a single destination (Trade Lab) has no second row: its tab would only repeat the area button. */}
+        {AREA_TABS[area].length > 1 && <div className="topbar-inner tabbar-row">
           <nav className={`tabs ${area}-tabs`} role="tablist" aria-label={AREAS.find((a) => a.id === area)!.label}>
             {AREA_TABS[area].map((t) => {
               // Each "needs your input" mark clears on its own (roster has a player / league complete).
@@ -182,9 +206,12 @@ export function App() {
                 <button
                   key={t.id}
                   role="tab"
+                  id={`tab-${t.id}`}
+                  aria-controls={!about && tab === t.id ? 'tabpanel' : undefined}
                   className="tab"
                   aria-selected={!about && tab === t.id}
-                  aria-describedby={mark ? 'needs-input' : undefined}
+                  title={mark ? (t.id === 'roster' ? rosterText : leagueText) : undefined}
+                  aria-describedby={mark ? (t.id === 'roster' ? 'needs-roster' : 'needs-league') : undefined}
                   onClick={() => go(t.id)}
                 >
                   {t.label}
@@ -194,10 +221,16 @@ export function App() {
               );
             })}
           </nav>
-        </div>
+        </div>}
       </div>
       <main>
+        {!about && <h1 className="sr-only">{AREAS.find((a) => a.id === area)!.label}</h1>}
         {saveFailed && <div className="notice" style={{ marginBottom: 12 }}>Changes can’t be saved in this browser (storage is blocked or full).</div>}
+        {/* The panel for the selected tab (only where a tab row exists). display:contents keeps layout unchanged. */}
+        <div
+          className="tabpanel"
+          {...(!about && AREA_TABS[area].length > 1 ? { role: 'tabpanel', id: 'tabpanel', 'aria-labelledby': `tab-${tab}` } : {})}
+        >
         {about && status.state !== 'ready' && <AboutView />}
         {!about && status.state === 'loading' && <div className="empty">Loading NHL schedule…</div>}
         {!about && status.state === 'error' && (
@@ -211,7 +244,8 @@ export function App() {
             dispatch={dispatch}
             data={status.data}
             toast={toast}
-            periodBar={!about && area === 'planner'}
+            periodBar={!about && (area === 'planner' || area === 'trades')}
+            onTradeLab={!about && tab === 'trades'}
             onOpenSettings={() => go('league-settings')}
           >
             {about && <AboutView />}
@@ -225,16 +259,17 @@ export function App() {
             {!about && isEvaluatorTab(tab) && <EvaluatorView page={tab === 'player-rankings' ? 'rankings' : 'roster'} onGoRoster={() => go('roster')} />}
           </Ready>
         )}
+        </div>
       </main>
       <DataFooter status={status} onContact={() => setContactOpen(true)} />
-      {contactOpen && <ContactModal onClose={() => setContactOpen(false)} />}
+      {contactOpen && <ContactModal onClose={() => setContactOpen(false)} onSent={() => { setContactOpen(false); setToastMsg('Message sent. Thanks for getting in touch!'); }} />}
       {toastMsg && <div className="toast" role="status">{toastMsg}</div>}
-    </>
+    </PlayerCardProvider>
   );
 }
 
 /** The contact form, opened from the footer. */
-function ContactModal({ onClose }: { onClose: () => void }) {
+function ContactModal({ onClose, onSent }: { onClose: () => void; onSent: () => void }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     window.addEventListener('keydown', onKey);
@@ -243,7 +278,7 @@ function ContactModal({ onClose }: { onClose: () => void }) {
   return (
     <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="panel modal" role="dialog" aria-modal="true" aria-label="Contact">
-        <ContactForm onBack={onClose} />
+        <ContactForm onBack={onClose} onSent={onSent} />
       </div>
     </div>
   );
@@ -278,13 +313,9 @@ function DataFooter({ status, onContact }: { status: DataStatus; onContact: () =
   );
 }
 
-/** Which kind of period the app analyzes. Not saved: every visit starts on Next Week. */
-type Mode = 'week' | 'playoffs' | 'custom';
-const MODES: { id: Mode; label: string }[] = [
-  { id: 'week', label: 'Next Week' },
-  { id: 'playoffs', label: 'Playoffs' },
-  { id: 'custom', label: 'Custom' },
-];
+/** Which kind of period the app analyzes (see periodModes.ts). Not saved: every visit starts on DEFAULT_PERIOD_MODE. */
+type Mode = PeriodMode;
+const MODES = PERIOD_MODES;
 
 /** A user-defined period in Custom mode; dates stay empty until filled in. */
 interface CustomPeriod {
@@ -311,12 +342,16 @@ function Ready(props: {
   dispatch: AppCtx['dispatch'];
   data: AppCtx['data'];
   toast: AppCtx['toast'];
-  /** Games Optimizer destinations only (not Player Normalizer, My Team or About). */
+  /** Games Optimizer destinations only (not Stats Normalizer, My Team or About). */
   periodBar: boolean;
+  /** Trade Lab is the destination being shown (it opens on Playoffs → Full Playoffs; see periodModes.ts). */
+  onTradeLab?: boolean;
   onOpenSettings: () => void;
   children: React.ReactNode;
 }) {
-  const { state, dispatch, data, toast } = props;
+  const { state, dispatch: baseDispatch, toast } = props;
+  // The user's league eligibility overrides (League Settings) are applied once, here, to the whole directory: every table, search, filter, lineup, schedule, trade and card below reads the same positions.
+  const data = useMemo(() => ({ ...props.data, players: applyEligibility(props.data.players, state.eligibility) as typeof props.data.players }), [props.data, state.eligibility]);
 
   const lookup = useMemo(() => buildPlayerLookup(data.players, state.customPlayers), [data.players, state.customPlayers]);
 
@@ -324,13 +359,47 @@ function Ready(props: {
   useEffect(() => {
     for (const e of state.roster) {
       const p = lookup.resolve(e.playerId);
-      if (p && p.id !== e.playerId) dispatch({ type: 'replacePlayer', from: e.playerId, to: p.id });
+      if (p && p.id !== e.playerId) baseDispatch({ type: 'replacePlayer', from: e.playerId, to: p.id });
     }
-  }, [lookup, state.roster, dispatch]);
+  }, [lookup, state.roster, baseDispatch]);
 
   const teams = useMemo(() => new Map(data.teams.map((t) => [t.id, t])), [data.teams]);
 
-  const [mode, setMode] = useState<Mode>('week');
+  const [mode, setModeState] = useState<Mode>(DEFAULT_PERIOD_MODE);
+  // The Playoffs round the user chose this session (2026-12-07). Not saved: an untouched Playoffs period shows Full Playoffs, whatever round an older save holds.
+  const [chosenRound, setChosenRound] = useState<string | null>(null);
+  // Trade Lab's own default (2026-12-06): Playoffs while the user has chosen no period this visit (then their choice stands everywhere); undone for the other destinations when Trade Lab is left untouched.
+  const deliberate = useRef(false);
+  const [tradeLabDefault, setTradeLabDefault] = useState(false);
+  const chosePeriod = () => {
+    deliberate.current = true;
+    setTradeLabDefault(false);
+  };
+  const setMode = (m: Mode) => {
+    chosePeriod();
+    setModeState(m);
+  };
+  const dispatch = useCallback(
+    (a: Action) => {
+      if (a.type === 'select') {
+        chosePeriod();
+        setChosenRound((cur) => roundChosen(mode, cur, a.selection));
+      }
+      baseDispatch(a);
+    },
+    [mode, baseDispatch], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const modeBeforeTradeLab = useRef<Mode>(DEFAULT_PERIOD_MODE);
+  useEffect(() => {
+    if (shouldApplyTradeLabDefault({ onTradeLab: !!props.onTradeLab, deliberate: deliberate.current, applied: tradeLabDefault })) {
+      modeBeforeTradeLab.current = mode;
+      setModeState('playoffs');
+      setTradeLabDefault(true);
+    } else if (shouldRestoreAfterTradeLab({ onTradeLab: !!props.onTradeLab, applied: tradeLabDefault })) {
+      setModeState(modeBeforeTradeLab.current);
+      setTradeLabDefault(false);
+    }
+  }, [props.onTradeLab]); // eslint-disable-line react-hooks/exhaustive-deps
   const [customPeriods, setCustomPeriods] = useState<CustomPeriod[]>(() => [newCustomPeriod()]);
   const [customTotal, setCustomTotal] = useState(false);
 
@@ -349,6 +418,11 @@ function Ready(props: {
     return { id: 'week', name: 'Next Week', start, end, dates: eachDate(start, end) };
   }, [today]);
 
+  const thisWeekWindow = useMemo<Window>(() => {
+    const { start, end } = thisWeek(today);
+    return { id: 'thisWeek', name: 'This Week', start, end, dates: eachDate(start, end) };
+  }, [today]);
+
   const customWindows = useMemo<Window[]>(() => {
     const out: Window[] = customPeriods.flatMap((p, i) =>
       isComplete(p) ? [{ id: p.id, name: p.name.trim() || `Period ${i + 1}`, start: p.start, end: p.end, dates: eachDate(p.start, p.end) }] : [],
@@ -358,9 +432,10 @@ function Ready(props: {
     return out;
   }, [customPeriods, customTotal]);
 
-  const windows = mode === 'week' ? [weekWindow] : mode === 'playoffs' ? playoffWindows : customWindows;
-  // Playoffs default to the first round; Custom to its first period. Neither has a window until one exists.
-  const selected: Window | undefined = windows.find((w) => w.id === state.selection) ?? windows[0];
+  const windows = mode === 'thisWeek' ? [thisWeekWindow] : mode === 'week' ? [weekWindow] : mode === 'playoffs' ? playoffWindows : customWindows;
+  // Playoffs default to Full Playoffs (until a round is chosen this session); Custom to its first period. Neither has a window until one exists.
+  const selection = periodSelection(mode, chosenRound, state.selection);
+  const selected: Window | undefined = windows.find((w) => w.id === selection) ?? windows[0];
 
   const playersMap = useMemo(() => {
     const m = new Map<string, Player>();
@@ -417,6 +492,7 @@ function Ready(props: {
       {props.periodBar && <PeriodBar {...controls} hasWindow={!!selected} />}
       {/* The league summary line shows only on the Roster tab (in-page); removed from the other tabs 2026-11-26. */}
       {props.periodBar && !selected ? <div className="empty">Enter a start and end date for your period above.</div> : props.children}
+      <PlayerCardHost />
     </Ctx.Provider>
   );
 }
@@ -447,9 +523,12 @@ function PeriodBar(props: PeriodControls & { hasWindow: boolean }) {
             </button>
           ))}
         </div>
-        {mode === 'week' && <span className="small muted">{formatRange(selected.start, selected.end)}</span>}
+        {(mode === 'week' || mode === 'thisWeek') && (
+          // Its own line directly under the period selector (2026-11-28), where Playoffs and Custom show their range.
+          <span className="small muted week-range">{formatRange(selected.start, selected.end)}</span>
+        )}
       </div>
-      {mode !== 'week' && (
+      {mode !== 'week' && mode !== 'thisWeek' && (
         <div className="period-controls">
           {windows.length > 0 && (
             <div className="segmented" role="group" aria-label="Date range">
@@ -510,7 +589,7 @@ function CustomEditor({ customPeriods, setCustomPeriods, customTotal, setCustomT
   );
 }
 
-/** Small, muted "!" marking a section that still needs the user's input (described by #needs-input). */
+/** Small, muted "!" marking a section that still needs the user's input (described by the button.s title and #needs-league / #needs-roster). */
 function NeedsMark() {
   return (
     <span className="needs-mark" aria-hidden="true">

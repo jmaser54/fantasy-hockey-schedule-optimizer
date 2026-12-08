@@ -1,40 +1,74 @@
-name: Sync snapshot (dry run)
+name: Sync snapshot
 
-# DRY RUN ONLY. Retrieves the latest complete data snapshot from the Testing repository
-# (data/release.json + public/data/**), validates it with the snapshot consumer in
-# snapshot-sync/, and reports whether it would be accepted. It never commits and never
-# changes Live's data; the existing "Refresh NHL data" workflow stays the only writer.
-# The cutover (a separate, explicit step) turns the dry run off and removes the old refresh.
+# Live's ONE data writer (V1 cutover). Brings Live's data to the latest complete snapshot published by the Testing repository, or leaves Live's data
+# exactly as it is and says why. It replaces the old "Refresh NHL data" workflow (removed), which fetched its own incompatible data.
+# Design: docs/PROJECT_SOURCE_OF_TRUTH.md §K "Release manifest and Live consumption".
+#
+#   sync    (contents: write)  1. fetch Testing's data/release.json + public/data (one commit, one snapshot)
+#                              2. scripts/sync-snapshot.ts: policy + integrity + whole-snapshot validation on a STAGED copy, then one journalled,
+#                                 verified transaction (every file of the snapshot set or none); a rejection changes nothing
+#                              3. commit ONLY the snapshot set, rebase, re-run check-data on the result, push (never forced)
+#   deploy  (pages: write)     runs only when step 3 pushed a commit (pushes made with GITHUB_TOKEN start no other workflow), or on request
+#
+# OBSERVABILITY: a snapshot that is rejected (unapproved pipeline revision, failed integrity or validation, wrong season, too old, not newer) is never applied AND fails the
+# run, so GitHub emails the owner; "unchanged" (Testing has published nothing new) and a successful apply are green. An unreachable Testing source fails the checkout step.
+# Independently, the CLI fails the run whenever Live's CURRENT snapshot is more than 48 hours old (scripts/sync-snapshot.ts, STALE_AFTER_HOURS), whatever else happened.
+# SAFE SWITCH: the workflow writes only while the repository variable SYNC_APPLY is exactly "true". Without it, every run (scheduled, manual or from the
+# Testing notification) is a dry run that validates and reports and changes nothing. A manual run can also force a dry run (dry_run).
+# Required repository variable: APPROVED_PIPELINE_REVISION (the pipeline revision the owner approved; no value: nothing is accepted).
+# Optional: LIVE_DATA_PIN (non-empty: skips only the 36-hour freshness limit and the newer-than-current check, for pinning or recovery).
 
 on:
   schedule:
-    # Four times a day (UTC), offset from "Refresh NHL data" (17 past) so the two never start together.
-    # Runs on the default branch.
+    # Four times a day (UTC), 30 minutes after Testing's refresh slots (17 past). Runs on the default branch.
     - cron: '47 2,8,14,20 * * *'
   workflow_dispatch:
-  push:
-    # Runs once when this workflow itself changes, so a change is proven without waiting for a slot.
-    paths:
-      - '.github/workflows/sync-snapshot.yml'
+    inputs:
+      dry_run:
+        description: 'Force a dry run even when SYNC_APPLY is "true" (validate and report, change nothing).'
+        type: boolean
+        default: false
+      force_deploy:
+        description: 'Redeploy the default branch head even when this run committed nothing (recovery after a failed deploy).'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write   # reserved for the cutover; nothing in this dry run commits or pushes
+  contents: read
 
+# One sync at a time, whatever starts it. A waiting run may be replaced by a newer one (every run fetches the latest snapshot itself); a running one is never cancelled.
 concurrency:
-  group: sync-snapshot-${{ github.ref }}
+  group: sync-snapshot
   cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      result: ${{ steps.sync.outputs.result }}
+      snapshot_id: ${{ steps.sync.outputs.snapshot_id }}
+      committed: ${{ steps.commit.outputs.committed }}
+      commit: ${{ steps.commit.outputs.commit }}
     steps:
-      # The default branch, whatever it is called: scheduled runs always use it.
+      - name: Only the default branch may run this
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+        run: |
+          default=$(gh api "repos/$REPO" --jq .default_branch)
+          [ "$REF" = "$default" ] || { echo "::error::Run this workflow on the default branch ($default), not $REF."; exit 1; }
+          echo "BRANCH=$default" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Fetch the latest Testing snapshot
+      - name: Fetch the latest Testing snapshot (one commit)
         uses: actions/checkout@v4
         with:
           repository: jmaser54/fantasy-hockey-schedule-optimizer-testing
@@ -44,25 +78,71 @@ jobs:
             data/release.json
             public/data
           sparse-checkout-cone-mode: false
-      - name: Build a scratch destination (validator + a copy of Live's current data)
-        run: |
-          mkdir -p "$RUNNER_TEMP/dest/data"
-          cp -r snapshot-sync/. "$RUNNER_TEMP/dest/"
-          cp -r public "$RUNNER_TEMP/dest/"
-          [ -f data/release.json ] && cp data/release.json "$RUNNER_TEMP/dest/data/" || true
-          echo "source_commit=$(git -C .snapshot-source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-        id: prep
-      - name: Validate the snapshot (dry run)
+      - name: Validate and apply the snapshot
+        id: sync
         env:
           SOURCE_DIR: .snapshot-source
-          DEST_DIR: ${{ runner.temp }}/dest
-          DRY_RUN: '1'
+          # Absolute: the consumer runs this checkout's check-data from a temporary directory, so a relative DEST_DIR would not resolve (found in rehearsal).
+          DEST_DIR: ${{ github.workspace }}
           APPROVED_PIPELINE_REVISION: ${{ vars.APPROVED_PIPELINE_REVISION }}
           LIVE_DATA_PIN: ${{ vars.LIVE_DATA_PIN }}
+          # '1' (dry run) unless SYNC_APPLY is "true" and no dry run was requested. (An expression must not yield '' as its TRUE branch: '' is falsy.)
+          DRY_RUN: ${{ (vars.SYNC_APPLY != 'true' || inputs.dry_run == true) && '1' || '' }}
         run: |
-          echo "Testing commit: ${{ steps.prep.outputs.source_commit }}" >> "$GITHUB_STEP_SUMMARY"
-          node --experimental-strip-types --no-warnings snapshot-sync/scripts/sync-snapshot.ts
-      - name: Confirm Live's checkout is untouched
+          echo "Testing commit: $(git -C .snapshot-source rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Mode: $([ "$DRY_RUN" = 1 ] && echo 'DRY RUN (SYNC_APPLY is not "true", or a dry run was requested)' || echo 'APPLY')" >> "$GITHUB_STEP_SUMMARY"
+          node --experimental-strip-types --no-warnings scripts/sync-snapshot.ts
+      - name: "Dry run, unchanged or rejected - confirm Live's checkout is untouched"
+        if: always() && steps.sync.outputs.result != 'accepted'
         run: |
           git status --porcelain --untracked-files=all -- . ':!.snapshot-source' | tee /tmp/dirty
-          [ ! -s /tmp/dirty ] || { echo "::error::The dry run changed Live's files"; exit 1; }
+          [ ! -s /tmp/dirty ] || { echo "::error::The sync changed Live's files without accepting a snapshot"; exit 1; }
+      - name: Fail the run when the snapshot was rejected (Live keeps its last good data)
+        if: steps.sync.outputs.result == 'rejected'
+        run: |
+          echo "::error title=Snapshot rejected::The latest Testing snapshot was NOT applied; Live keeps its last known-good data. The reasons are in the log of the step above and in the run summary."
+          exit 1
+      - name: Commit and push the snapshot (only the snapshot set)
+        id: commit
+        if: steps.sync.outputs.result == 'accepted'
+        env:
+          SNAPSHOT_ID: ${{ steps.sync.outputs.snapshot_id }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git add -- public/data data/release.json
+          if git diff --cached --quiet; then
+            echo "Accepted, but the files already match: nothing to commit."
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          stray=$(git diff --cached --name-only | grep -v -E '^(public/data/|data/release\.json$)' || true)
+          [ -z "$stray" ] || { echo "::error::Refusing to commit files outside the snapshot set: $stray"; exit 1; }
+          git commit -m "data: snapshot $SNAPSHOT_ID (Testing $(git -C .snapshot-source rev-parse --short HEAD))"
+          for attempt in 1 2 3; do
+            git fetch origin "$BRANCH"
+            git rebase "origin/$BRANCH"
+            # The whole tree as it will be pushed (a code commit may have landed since the checkout).
+            node --experimental-strip-types --no-warnings scripts/check-data.ts
+            if git push origin "HEAD:$BRANCH"; then
+              echo "committed=true" >> "$GITHUB_OUTPUT"
+              echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "Pushed $(git rev-parse HEAD) to $BRANCH." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt): the branch moved; fetching again."
+            sleep $((attempt * 5))
+          done
+          echo "::error::Could not push after 3 attempts. Nothing was published; the next run starts again from a fresh fetch."
+          exit 1
+
+  # Pushes made with GITHUB_TOKEN start no other workflow, so deploy from here. The deploy workflow checks out the branch head, which contains the data commit.
+  deploy:
+    needs: sync
+    if: ${{ !cancelled() && (needs.sync.outputs.committed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_deploy == true)) }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/deploy-pages.yml

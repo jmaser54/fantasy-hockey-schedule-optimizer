@@ -1,8 +1,12 @@
-import { useEffect, useState, type MutableRefObject } from 'react';
-import { DEFAULT_LEAGUE, DEFAULT_PERIODS, validateLeague, validatePeriod } from '../domain/league.ts';
-import type { LeagueConfig, Period } from '../domain/types.ts';
+import { useEffect, useMemo, useState, type MutableRefObject } from 'react';
+import { defaultPositionsOf, draftPositions, eligibilityKey, searchDirectory, setOverride, SKATER_POSITIONS, isGoaliePositions, type EligibilityOverrides } from '../domain/eligibility.ts';
+import { leagueGaps, stillNeededMessage } from '../domain/setupGaps.ts';
+import { DEFAULT_LEAGUE, DEFAULT_PERIODS, isLeagueComplete, validateLeague, validatePeriod } from '../domain/league.ts';
+import { GOALIE_CATEGORIES, SKATER_CATEGORIES, isScoringComplete, type ScoringSettings } from '../domain/scoring.ts';
+import type { LeagueConfig, Period, Player } from '../domain/types.ts';
 import { useApp } from './context.ts';
 import { PosToggles } from './common.tsx';
+import { enterNext } from './enterNext.ts';
 
 /** Asks before leaving the page with unsaved edits: true when it's fine to leave. */
 export type LeaveGuard = MutableRefObject<(() => boolean) | null>;
@@ -18,16 +22,20 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
   const { state, dispatch, toast } = useApp();
   const [league, setLeague] = useState<LeagueConfig>(() => structuredClone(state.league));
   const [periods, setPeriods] = useState<Period[]>(() => structuredClone(state.periods));
+  const [scoring, setScoring] = useState<ScoringSettings>(() => structuredClone(state.scoring));
+  const [eligibility, setEligibility] = useState<EligibilityOverrides>(() => structuredClone(state.eligibility));
   // The saved values the draft started from: edits are anything that differs from these.
-  const [base, setBase] = useState(() => ({ league: state.league, periods: state.periods }));
-  const dirty = !same(league, base.league) || !same(periods, base.periods);
+  const [base, setBase] = useState(() => ({ league: state.league, periods: state.periods, scoring: state.scoring, eligibility: state.eligibility }));
+  const dirty = !same(league, base.league) || !same(periods, base.periods) || !same(scoring, base.scoring) || !same(eligibility, base.eligibility);
   // Saved settings changed elsewhere (another browser tab) while nothing is edited here: show them.
   useEffect(() => {
-    if (dirty || (same(state.league, base.league) && same(state.periods, base.periods))) return;
+    if (dirty || (same(state.league, base.league) && same(state.periods, base.periods) && same(state.scoring, base.scoring) && same(state.eligibility, base.eligibility))) return;
     setLeague(structuredClone(state.league));
     setPeriods(structuredClone(state.periods));
-    setBase({ league: state.league, periods: state.periods });
-  }, [state.league, state.periods]); // eslint-disable-line react-hooks/exhaustive-deps
+    setScoring(structuredClone(state.scoring));
+    setEligibility(structuredClone(state.eligibility));
+    setBase({ league: state.league, periods: state.periods, scoring: state.scoring, eligibility: state.eligibility });
+  }, [state.league, state.periods, state.scoring, state.eligibility]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     leaveGuard.current = () => !dirty || globalThis.confirm('Discard your unsaved league settings changes?');
     return () => {
@@ -47,18 +55,39 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
   const leagueErrors = validateLeague(league, { allowBlank: true });
   const filledActive = league.slots.reduce((n, s) => n + (Number.isNaN(s.count) ? 0 : s.count), 0);
   const periodErrors = periods.map(validatePeriod);
-  const hasErrors = leagueErrors.length > 0 || periodErrors.some(Boolean) || periods.length === 0;
+  const scoringError = scoring.skater.length === 0 ? 'Choose at least one skater category.' : null;
+  // What is still incomplete in the draft (2026-12-01): drives the banner and the amber field highlights, and clears as each field is filled in.
+  const gaps = leagueGaps(league, scoring);
+  const gapIds = new Set(gaps.map((g) => g.id));
+  const need = (id: string) => (gapIds.has(id) ? 'needs-fill' : undefined);
+  const savedIncomplete = !isLeagueComplete(base.league) || !isScoringComplete(base.scoring);
+  const hasErrors = leagueErrors.length > 0 || periodErrors.some(Boolean) || periods.length === 0 || !!scoringError;
 
+  // Saving confirms the scoring categories shown (the user has reviewed them on this page).
   const save = () => {
+    const confirmed = { ...scoring, confirmed: true };
     dispatch({ type: 'setLeague', league });
     dispatch({ type: 'setPeriods', periods });
-    setBase({ league, periods });
+    dispatch({ type: 'setScoring', scoring: confirmed });
+    if (!same(eligibility, state.eligibility)) dispatch({ type: 'setEligibility', eligibility });
+    setScoring(confirmed);
+    setBase({ league, periods, scoring: confirmed, eligibility });
     toast('Settings saved');
   };
   const discard = () => {
     setLeague(structuredClone(base.league));
     setPeriods(structuredClone(base.periods));
+    setScoring(structuredClone(base.scoring));
+    setEligibility(structuredClone(base.eligibility));
   };
+  const toggleCat = <K extends 'skater' | 'goalie'>(kind: K, id: ScoringSettings[K][number], on: boolean, order: readonly { id: string }[]) => {
+    const set = new Set<string>(scoring[kind]);
+    if (on) set.add(id);
+    else set.delete(id);
+    setScoring({ ...scoring, [kind]: order.map((c) => c.id).filter((x) => set.has(x)) });
+  };
+  // The playoff dates are defaults until the user has saved League Settings (2026-12-01): a review prompt, not a missing or invalid setting.
+  const needsReview = !state.periodsReviewed;
   const num = (v: string) => (v === '' ? NaN : Math.floor(Number(v)));
   const updSlot = (i: number, patch: Partial<LeagueConfig['slots'][number]>) =>
     setLeague({ ...league, slots: league.slots.map((s, k) => (k === i ? { ...s, ...patch } : s)) });
@@ -71,14 +100,29 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
           <h2>League Settings</h2>
         </div>
         <div className="panel-body">
+          {/* Only while something is incomplete: names it, and the fields themselves are outlined in amber. */}
+          {gaps.length > 0 && (
+            <p className="needs-note" role="status">
+              <span className="needs-mark" aria-hidden="true">!</span>
+              <span>
+                {stillNeededMessage(gaps)}
+              </span>
+            </p>
+          )}
+          {gaps.length === 0 && savedIncomplete && (
+            <p className="needs-note" role="status">
+              <span className="needs-mark" aria-hidden="true">!</span>
+              <span>Every field is filled in. Press Save to finish.</span>
+            </p>
+          )}
           <div className="form-row">
             <div className="field">
               <label htmlFor="rs">Roster Size (excluding IR)</label>
-              <input id="rs" type="number" min={1} value={Number.isNaN(league.rosterSize) ? '' : league.rosterSize} onChange={(e) => setLeague({ ...league, rosterSize: num(e.target.value) })} />
+              <input id="rs" {...enterNext('league')} className={need('rosterSize')} aria-invalid={gapIds.has('rosterSize') || undefined} type="number" min={1} value={Number.isNaN(league.rosterSize) ? '' : league.rosterSize} onChange={(e) => setLeague({ ...league, rosterSize: num(e.target.value) })} />
             </div>
             <div className="field">
               <label htmlFor="ir">IR Slots (extra)</label>
-              <input id="ir" type="number" min={0} value={Number.isNaN(league.irSlots) ? '' : league.irSlots} onChange={(e) => setLeague({ ...league, irSlots: num(e.target.value) })} />
+              <input id="ir" {...enterNext('league', league.slots.length === 0)} className={need('irSlots')} aria-invalid={gapIds.has('irSlots') || undefined} type="number" min={0} value={Number.isNaN(league.irSlots) ? '' : league.irSlots} onChange={(e) => setLeague({ ...league, irSlots: num(e.target.value) })} />
             </div>
           </div>
 
@@ -87,9 +131,9 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
           </h3>
           {league.slots.map((s, i) => (
             <div className="slot-row" key={i}>
-              <input aria-label="Slot name" value={s.label} onChange={(e) => updSlot(i, { label: e.target.value })} />
-              <input aria-label={`${s.label} count`} type="number" min={0} value={Number.isNaN(s.count) ? '' : s.count} onChange={(e) => updSlot(i, { count: num(e.target.value) })} />
-              <span>
+              <input aria-label="Slot name" {...enterNext('league')} className={need(`slot:${i}:name`)} value={s.label} onChange={(e) => updSlot(i, { label: e.target.value })} />
+               <input aria-label={`${s.label} count`} {...enterNext('league', i === league.slots.length - 1)} className={need(`slot:${i}:count`)} aria-invalid={gapIds.has(`slot:${i}:count`) || undefined} type="number" min={0} value={Number.isNaN(s.count) ? '' : s.count} onChange={(e) => updSlot(i, { count: num(e.target.value) })} />
+              <span className={need(`slot:${i}:positions`)}>
                 <PosToggles value={s.accepts} onChange={(accepts) => updSlot(i, { accepts })} />
               </span>
               <button className="icon-btn" aria-label={`Remove ${s.label}`} onClick={() => setLeague({ ...league, slots: league.slots.filter((_, k) => k !== i) })}>
@@ -114,12 +158,65 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
             </div>
           )}
 
-          <h3>Fantasy Playoff Rounds</h3>
+          <EligibilityEditor draft={eligibility} onChange={setEligibility} />
+
+          <h3>
+            Scoring Categories{' '}
+            {gapIds.has('scoring') && (
+              <>
+                <span className="needs-mark" aria-hidden="true">
+                  !
+                </span>{' '}
+                <span className="needs-hint">{scoring.skater.length ? 'Review your categories, then press Save to confirm them.' : 'Choose at least one skater category.'}</span>
+              </>
+            )}
+          </h3>
+          <div className={`cat-grid ${need('scoring') ?? ''}`}>
+            <fieldset>
+              <legend>Skaters</legend>
+              {SKATER_CATEGORIES.map((c) => (
+                <label key={c.id} className="cat-check">
+                  <input type="checkbox" checked={scoring.skater.includes(c.id)} onChange={(e) => toggleCat('skater', c.id, e.target.checked, SKATER_CATEGORIES)} />
+                  <span>
+                    {c.label}
+                    {'lower' in c && <span className="muted"> (fewer is better)</span>}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+            <fieldset>
+              <legend>Goalies</legend>
+              {GOALIE_CATEGORIES.map((c) => (
+                <label key={c.id} className="cat-check">
+                  <input type="checkbox" checked={scoring.goalie.includes(c.id)} onChange={(e) => toggleCat('goalie', c.id, e.target.checked, GOALIE_CATEGORIES)} />
+                  <span>
+                    {c.label}
+                    {'lower' in c && <span className="muted"> (fewer is better)</span>}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          </div>
+          {scoringError && (
+            <div className="notice error" style={{ marginTop: 8 }}>
+              {scoringError}
+            </div>
+          )}
+
+          <h3>
+            Fantasy Playoff Rounds{' '}
+            {needsReview && <span className="review-badge">Review dates</span>}
+          </h3>
+          {needsReview && (
+            <p className="review-note" role="status">
+              These are default dates. Change them to match your league’s actual playoff weeks, then press Save to confirm.
+            </p>
+          )}
           {periods.map((p, i) => (
             <div className="period-row" key={p.id}>
-              <input aria-label="Round name" value={p.name} onChange={(e) => updPeriod(i, { name: e.target.value })} />
-              <input aria-label={`${p.name} start`} type="date" value={p.start} onChange={(e) => updPeriod(i, { start: e.target.value })} />
-              <input aria-label={`${p.name} end`} type="date" value={p.end} onChange={(e) => updPeriod(i, { end: e.target.value })} />
+              <input aria-label="Round name" {...enterNext('rounds')} value={p.name} onChange={(e) => updPeriod(i, { name: e.target.value })} />
+              <input aria-label={`${p.name} start`} {...enterNext('rounds')} type="date" value={p.start} onChange={(e) => updPeriod(i, { start: e.target.value })} />
+              <input aria-label={`${p.name} end`} {...enterNext('rounds', i === periods.length - 1)} type="date" value={p.end} onChange={(e) => updPeriod(i, { end: e.target.value })} />
               <button className="icon-btn" aria-label={`Remove ${p.name}`} disabled={periods.length <= 1} onClick={() => setPeriods(periods.filter((_, k) => k !== i))}>
                 ✕
               </button>
@@ -140,16 +237,119 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
               Restore 2027 Defaults
             </button>
           </div>
-          <div className="modal-actions">
-            <button className="btn ghost" disabled={!dirty} onClick={discard}>
-              Discard changes
-            </button>
-            <button className="btn primary" disabled={hasErrors} onClick={save}>
-              Save
-            </button>
-          </div>
+        </div>
+        {/* One Save, pinned to the bottom of the page so it is always in reach (2026-12-01): it saves League Settings and confirms them. */}
+        <div className="settings-actions">
+          <span className="settings-actions-note" role="status">
+            {dirty ? 'Unsaved changes' : savedIncomplete || needsReview ? 'Save to confirm your League Settings' : ''}
+          </span>
+          <button className="btn ghost" disabled={!dirty} onClick={discard}>
+            Discard changes
+          </button>
+          <button className="btn primary" disabled={hasErrors} onClick={save}>
+            Save League Settings
+          </button>
         </div>
       </section>
     </div>
   );
 }
+
+/**
+ * "Adjust Player Position Eligibility" (2026-12-02): the user's own position eligibility for any player in the directory, for leagues whose rules differ from the data source's.
+ * It edits a draft that League Settings' Save persists with the rest (browser-local, `AppState.eligibility`), and every table, filter, lineup and rank then uses it. Closed by default.
+ */
+function EligibilityEditor({ draft, onChange }: { draft: EligibilityOverrides; onChange: (v: EligibilityOverrides) => void }) {
+  const { data } = useApp();
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState('');
+  const [focus, setFocus] = useState(false);
+  const [picked, setPicked] = useState<string | null>(null);
+  const byKey = useMemo(() => new Map(data.players.map((p) => [eligibilityKey(p), p])), [data.players]);
+  const results = useMemo(() => (open ? searchDirectory(q, data.players) : []), [open, q, data.players]);
+  // The player being edited, and everyone with a saved override that still matches a directory player (stale keys are kept but not listed).
+  const current = picked ? byKey.get(picked) : undefined;
+  const customized = useMemo(() => Object.keys(draft).flatMap((k) => { const p = byKey.get(k) ?? data.players.find((x) => x.id === k || (x.espnId !== undefined && `espn-${x.espnId}` === k)); return p && !isSkipped(p, draft) ? [p] : []; }), [draft, byKey, data.players]);
+  const edit = (p: Player, positions: readonly import('../domain/types.ts').Position[] | null) => onChange(setOverride(draft, p, positions));
+  const row = (p: Player) => {
+    const defaults = defaultPositionsOf(p);
+    const now = draftPositions(p, draft);
+    const goalie = isGoaliePositions(defaults);
+    return (
+      <div className="elig-edit">
+        <div className="elig-line">
+          <b>{p.name}</b> <span className="muted small">{p.team} · Default {defaults.join(', ')}</span>
+        </div>
+        <div className="elig-line">
+          <PosToggles
+            value={now}
+            options={goalie ? ['G'] : SKATER_POSITIONS}
+            disabled={goalie}
+            onChange={(v) => v.length > 0 && edit(p, v)}
+          />
+          <button type="button" className="btn small ghost" disabled={now.join() === defaults.join()} onClick={() => edit(p, null)}>
+            Reset
+          </button>
+        </div>
+      </div>
+    );
+  };
+  return (
+    <>
+      <h3 className="elig-head">
+        <button type="button" aria-expanded={open} aria-controls="elig-body" onClick={() => setOpen(!open)}>
+          Adjust Player Position Eligibility
+          <span className={`team-chev elig-chev${open ? ' open' : ''}`} aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="16" height="16">
+              <path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </span>
+        </button>
+      </h3>
+      {open && (
+        <div id="elig-body" className="elig-body">
+          <div className="search ev-search">
+            <input
+              value={q}
+              placeholder="Search for a player…"
+              aria-label="Search for a player"
+              onChange={(e) => setQ(e.target.value)}
+              onFocus={() => setFocus(true)}
+              onBlur={() => setTimeout(() => setFocus(false), 150)}
+            />
+            {focus && q.trim().length >= 2 && (
+              <ul className="suggest" role="listbox">
+                {results.length === 0 && <li className="muted">No players match “{q}”</li>}
+                {results.map((p) => (
+                  <li key={p.id} role="option" aria-selected={false} onMouseDown={(e) => (e.preventDefault(), setPicked(eligibilityKey(p)), setQ(''))}>
+                    <span>{p.name}</span>
+                    <span className="pos">{draftPositions(p, draft).join(', ')}</span>
+                    <span className="meta">{p.team}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          {current && row(current)}
+          {customized.length > 0 && (
+            <ul className="elig-list" aria-label="Players with customized eligibility">
+              {customized.map((p) => (
+                <li key={p.id}>
+                  <span>
+                    {p.name} <span className="muted small">Default {defaultPositionsOf(p).join(', ')} → {draftPositions(p, draft).join(', ')}</span>
+                  </span>
+                  <button type="button" className="btn small ghost" onClick={() => edit(p, null)}>
+                    Reset
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** A saved override that does not apply to this player (invalid for him, or equal to his default) is not listed. */
+const isSkipped = (p: Player, draft: EligibilityOverrides) => draftPositions(p, draft).join() === defaultPositionsOf(p).join();

@@ -8,11 +8,13 @@ import {
   DEFAULT_RANKING_MIN_GP,
   evaluatePlayers,
   evaluateSubject,
+  filterSubjects,
   rankPlayers,
   RANKING_STATS,
   SEASON_GAMES,
   resolveBenchmark,
   rosterNhlIds,
+  CATEGORY_STATS,
   SCALED_STATS,
   STAT_DEFINITIONS,
   UNCHANGED_STATS,
@@ -61,9 +63,9 @@ const stats = buildStatsIndex([line(1, 20), line(2, 10, { goals: 5, points: 14 }
 
 describe('statistic definitions', () => {
   it('cover every V1 statistic exactly once with the documented treatment', () => {
-    expect(STAT_DEFINITIONS.map((d) => d.key).sort()).toEqual([...SCALED_STATS, ...UNCHANGED_STATS].sort());
+    expect(STAT_DEFINITIONS.map((d) => d.key).sort()).toEqual([...SCALED_STATS, ...CATEGORY_STATS, ...UNCHANGED_STATS].sort());
     const treatment = Object.fromEntries(STAT_DEFINITIONS.map((d) => [d.key, d.treatment]));
-    for (const k of SCALED_STATS) expect(treatment[k]).toBe('scaled');
+    for (const k of [...SCALED_STATS, ...CATEGORY_STATS]) expect(treatment[k]).toBe('scaled');
     for (const k of ['gamesPlayed', 'plusMinus', 'shootingPct', 'faceoffWinPct', 'toiPerGame']) expect(treatment[k]).toBe('unchanged');
   });
 });
@@ -169,6 +171,12 @@ describe('resolveBenchmark', () => {
     expect(e.benchmark).toMatchObject({ available: true, basis: 'full-season', gamesPlayed: 82 }); // league max, for labels only
     expect(e.roster[0]!.adjusted).toMatchObject({ goals: 7, assists: 9, points: 16 });
     expect(resolveBenchmark({ kind: 'full-season' }, [], buildStatsIndex([]))).toMatchObject({ available: false, reason: 'no-stats' });
+  });
+
+  it('None benchmark shows the raw totals: nothing is scaled', () => {
+    const e = evaluatePlayers({ roster: [entry('nhl-2')], resolve, stats: buildStatsIndex([line(2, 8, { goals: 7, points: 16 }), line(9, 82)]), benchmark: { kind: 'none' } });
+    expect(e.benchmark).toMatchObject({ available: true, basis: 'full-season', choice: { kind: 'none' } });
+    expect(e.roster[0]!.adjusted).toMatchObject({ goals: 7, points: 16 });
   });
 
   it('roster max is the highest GP among roster skaters with stats (first in roster order on ties)', () => {
@@ -298,11 +306,11 @@ describe('rankPlayers', () => {
     expect(at82[0]!.value).toBe(82);
   });
 
-  it('defaults to a 10-game minimum, adjustable down to everyone', () => {
-    expect(DEFAULT_RANKING_MIN_GP).toBe(10);
-    expect(rankPlayers(league, { stat: 'goals', benchmarkGp: 20 }).map((x) => x.name)).toEqual(['Eleven', 'Ten']);
+  it('defaults to no minimum (Min GP 0, everyone with stats since 2026-12-01), adjustable up', () => {
+    expect(DEFAULT_RANKING_MIN_GP).toBe(0);
+    expect(rankPlayers(league, { stat: 'goals', benchmarkGp: 20 })).toHaveLength(5);
+    expect(rankPlayers(league, { stat: 'goals', benchmarkGp: 20, minGamesPlayed: 10 }).map((x) => x.name)).toEqual(['Eleven', 'Ten']);
     expect(rankPlayers(league, { stat: 'goals', benchmarkGp: 20, minGamesPlayed: 5 }).map((x) => x.name)).toEqual(['Eleven', 'Ten', 'Twelve']);
-    expect(rankPlayers(league, { stat: 'goals', benchmarkGp: 20, minGamesPlayed: 1 })).toHaveLength(5);
   });
 
   it('filters by NHL position and sorts either way', () => {
@@ -366,5 +374,34 @@ describe('rankPlayers', () => {
 
   it('handles an empty league', () => {
     expect(rankPlayers([], { stat: 'goals', benchmarkGp: 20 })).toEqual([]);
+  });
+});
+
+describe('filterSubjects (My Players position and Min GP filters)', () => {
+  const rows = [
+    { name: 'C early', stats: line(1, 3, { position: 'C' }) },
+    { name: 'C regular', stats: line(2, 20, { position: 'C' }) },
+    { name: 'LW regular', stats: line(3, 20, { position: 'L' }) },
+    { name: 'D regular', stats: line(4, 12, { position: 'D' }) },
+    { name: 'No stats', stats: undefined },
+  ];
+  it('shows the whole roster by default (position All, Min GP 0), including a player with no games', () => {
+    expect(filterSubjects(rows, 'all', 0).map((r) => r.name)).toEqual(['C early', 'C regular', 'LW regular', 'D regular', 'No stats']);
+  });
+  it('filters by NHL position; a row without stats cannot match one', () => {
+    expect(filterSubjects(rows, 'C', 0).map((r) => r.name)).toEqual(['C early', 'C regular']);
+    expect(filterSubjects(rows, 'L', 0).map((r) => r.name)).toEqual(['LW regular']);
+    expect(filterSubjects(rows, 'R', 0)).toEqual([]);
+  });
+  it('filters by Min GP (inclusive); a row without stats counts as 0 games', () => {
+    expect(filterSubjects(rows, 'all', 1).map((r) => r.name)).toEqual(['C early', 'C regular', 'LW regular', 'D regular']);
+    expect(filterSubjects(rows, 'all', 12).map((r) => r.name)).toEqual(['C regular', 'LW regular', 'D regular']);
+    expect(filterSubjects(rows, 'all', 13).map((r) => r.name)).toEqual(['C regular', 'LW regular']);
+    expect(filterSubjects(rows, 'C', 10).map((r) => r.name)).toEqual(['C regular']);
+  });
+  it('does not change or reorder the rows it keeps', () => {
+    const kept = filterSubjects(rows, 'all', 0);
+    expect(kept[1]).toBe(rows[1]);
+    expect(rows).toHaveLength(5);
   });
 });

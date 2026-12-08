@@ -1,0 +1,258 @@
+/**
+ * Player Card (2026-12-02, redesigned 2026-12-03): the same inset card for every player name in the app. Header: name, NHL team and eligible positions, POS RK and
+ * ROST; PR7 / PR15 / PR30 / Season PR beneath. The table is one row per team game (newest first): Date and Opponent (both stay put while it scrolls sideways), then one
+ * column per League Settings category. Focus returns to the clicked name on close, without any scrolling or zoom (focus is only moved to buttons, never to a text field).
+ * The ratings come from `usePlayerRater` (the one Player Rater load every other surface uses); the game rows from the validated game log. Nothing else is fetched.
+ */
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { loadGameLog, type GameLogResult } from '../data/load.ts';
+import { cardGameRows, cardSeasonRow, NOT_AVAILABLE, NOT_PLAYED } from '../domain/playerCard.ts';
+import { formatPosRank, describePosRank } from '../domain/positionRank.ts';
+import { useApp } from './context.ts';
+import { formatRating, formatRostered, usePlayerRater } from './usePlayerRater.ts';
+
+interface OpenCard {
+  nhlId: number;
+  name: string;
+  opener: HTMLElement | null;
+}
+const CardCtx = createContext<((nhlId: number, name: string, opener: HTMLElement | null) => void) | null>(null);
+const CardStateCtx = createContext<{ card: OpenCard | null; close: () => void }>({ card: null, close: () => {} });
+
+/** A player's name: opens the Player Card. Without an NHL id (an ESPN-only or custom player) it is plain text. */
+export function PlayerName({ nhlId, name, inButton = false, className }: { nhlId: number | undefined; name: string; /** The name sits inside another button (a Lineup row): a span, so no button nests in a button. */ inButton?: boolean; className?: string }) {
+  const open = useContext(CardCtx);
+  if (nhlId === undefined || !open) return <span className={className}>{name}</span>;
+  if (inButton) {
+    return (
+      <span
+        className={`name-link${className ? ` ${className}` : ''}`}
+        role="link"
+        onClick={(e) => {
+          e.stopPropagation();
+          open(nhlId, name, e.currentTarget);
+        }}
+      >
+        {name}
+      </span>
+    );
+  }
+  // The button sits in a plain span, the element the name was in before, so every existing style and selector for the name still applies.
+  return (
+    <span className={className}>
+      <button type="button" className="name-link" onClick={(e) => open(nhlId, name, e.currentTarget)}>
+        {name}
+      </button>
+    </span>
+  );
+}
+
+export function PlayerCardProvider({ children }: { children: ReactNode }) {
+  const [card, setCard] = useState<OpenCard | null>(null);
+  const open = useCallback((nhlId: number, name: string, opener: HTMLElement | null) => setCard({ nhlId, name, opener }), []);
+  const close = useCallback(() => {
+    setCard((c) => {
+      // Back to the name that was clicked: a plain focus with no scrolling (no zoom, no viewport change).
+      const opener = c?.opener;
+      if (opener && opener.isConnected) setTimeout(() => opener.focus({ preventScroll: true }), 0);
+      return null;
+    });
+  }, []);
+  const state = useMemo(() => ({ card, close }), [card, close]);
+  return (
+    <CardCtx.Provider value={open}>
+      <CardStateCtx.Provider value={state}>{children}</CardStateCtx.Provider>
+    </CardCtx.Provider>
+  );
+}
+
+/** Renders the open card. Mounted once inside the app's data context (the card reads the player directory, roster and League Settings from it). */
+export function PlayerCardHost() {
+  const { card, close } = useContext(CardStateCtx);
+  return card ? <PlayerCardModal key={card.nhlId} card={card} onClose={close} /> : null;
+}
+
+const compactDate = (iso: string) => `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}`;
+
+function PlayerCardModal({ card, onClose }: { card: OpenCard; onClose: () => void }) {
+  const { data, state } = useApp();
+  const rater = usePlayerRater();
+  const [result, setResult] = useState<GameLogResult | 'loading'>('loading');
+  const [attempt, setAttempt] = useState(0);
+  const dialog = useRef<HTMLDivElement>(null);
+  const closeBtn = useRef<HTMLButtonElement>(null);
+  const scoring = state.scoring;
+  useEffect(() => {
+    let live = true;
+    setResult('loading');
+    void loadGameLog(card.nhlId).then((r) => live && setResult(r));
+    return () => {
+      live = false;
+    };
+  }, [card.nhlId, attempt]);
+  // Escape closes; Tab stays inside the card; the page behind does not scroll while it is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation(); // only the card closes: a Lineup sheet underneath stays open
+        onClose();
+      } else if (e.key === 'Tab' && dialog.current) {
+        const f = [...dialog.current.querySelectorAll<HTMLElement>('button, [tabindex="0"]')].filter((x) => x.offsetParent !== null);
+        if (f.length === 0) return;
+        const first = f[0]!;
+        const last = f[f.length - 1]!;
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus({ preventScroll: true }); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus({ preventScroll: true }); }
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.documentElement.classList.add('card-open');
+    closeBtn.current?.focus({ preventScroll: true });
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      document.documentElement.classList.remove('card-open');
+    };
+  }, [onClose]);
+  const table = useMemo(() => {
+    if (result === 'loading' || result.status !== 'ok') return null;
+    return cardGameRows(result.file, result.file.kind === 'S' ? scoring.skater : scoring.goalie);
+  }, [result, scoring]);
+  // The SEASON / TOTAL row: the player's complete season values from the Player Rater file's season row (a copy of the canonical season statistics), not the games listed.
+  const seasonCells = useMemo(
+    () => (table && result !== 'loading' && result.status === 'ok' ? cardSeasonRow(rater.file, card.nhlId, result.file.kind, table.categories.map((c) => c.id)) : undefined),
+    [table, result, rater.file, card.nhlId],
+  );
+
+  // Header facts: the directory entry for this NHL id (team, eligibility), with the roster's own eligibility override when he is on the roster.
+  const player = useMemo(() => data.players.find((p) => p.nhlId === card.nhlId), [data.players, card.nhlId]);
+  const positions = useMemo(() => {
+    if (!player) return [];
+    const mine = state.roster.find((e) => e.playerId === player.id);
+    return mine?.positionsOverride && mine.positionsOverride.length > 0 ? mine.positionsOverride : player.positions;
+  }, [player, state.roster]);
+  const onIr = !!player && state.roster.find((e) => e.playerId === player.id)?.onIr === true;
+  // Season games played: the Player Rater file's season row (the canonical season statistics), first column for skaters and goalies alike.
+  const seasonGp = rater.file ? (rater.file.skaters[`nhl-${card.nhlId}`]?.s ?? rater.file.goalies[`nhl-${card.nhlId}`]?.s)?.[0] : undefined;
+  const ratings = rater.of(card.nhlId);
+  const rank = rater.posRank(card.nhlId);
+  const rost = rater.rostered(card.nhlId);
+  const metric = (v: number | null | undefined) => (!rater.ready ? '…' : formatRating(v));
+  const metrics: { key: string; label: string; value: string; title: string }[] = [
+    { key: 'pr7', label: 'PR7', value: metric(ratings?.pr7), title: 'Player Rater, last 7 days (your League Settings categories)' },
+    { key: 'pr15', label: 'PR15', value: metric(ratings?.pr15), title: 'Player Rater, last 15 days (your League Settings categories)' },
+    { key: 'pr30', label: 'PR30', value: metric(ratings?.pr30), title: 'Player Rater, last 30 days (your League Settings categories)' },
+    { key: 'pr', label: 'Season PR', value: metric(ratings?.pr), title: 'Player Rater, whole season (your League Settings categories)' },
+  ];
+  return (
+    <div className="backdrop card-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="panel modal player-card" role="dialog" aria-modal="true" aria-label={`${card.name}`} ref={dialog}>
+        <div className="card-head">
+          <div className="card-id">
+            <h2>{card.name}</h2>
+            {player && (
+              <div className="card-sub">
+                <span className="card-team">{player.team}</span>
+                {positions.length > 0 && <span className="card-pos">{positions.join(', ')}{onIr && <> <span className="card-ir">[IR]</span></>}</span>}
+              </div>
+            )}
+            <div className="card-rost" title="Percent of ESPN leagues that roster this player">
+              <b>ROST</b> {!rater.ready ? '…' : formatRostered(rost)}
+              {rater.ready && rost !== null ? '%' : ''}
+              <span className="card-gp" title="Games played this season">
+                <b>GP</b> {!rater.ready ? '…' : seasonGp === undefined || seasonGp === null ? '—' : seasonGp}
+              </span>
+            </div>
+          </div>
+          <div className="card-rank">
+            <button type="button" className="card-close" aria-label="Close" onClick={onClose} ref={closeBtn}>
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+              </svg>
+            </button>
+            <div className="card-rk" title={rank ? describePosRank(rank) : 'No position rank yet'}>
+              <span className="card-rk-l">POS RK</span>
+              {/* Every eligible position's rank (C, LW, RW, D, G order). One and two positions are one line in the standard bubble; only three positions may wrap (smaller text, taller bubble). */}
+              <span className="card-rk-v" data-n={rank ? rank.all.length : 1}>
+                {!rater.ready ? '…' : rank ? rank.all.map((e, i) => (
+                  <span key={e.pos} className="card-rk-i">
+                    {formatPosRank(e)}
+                    {i < rank.all.length - 1 ? ',' : ''}
+                  </span>
+                )) : '—'}
+              </span>
+            </div>
+          </div>
+        </div>
+        <div className="card-metrics">
+          {metrics.map((m) => (
+            <div key={m.key} className="card-metric" title={m.title}>
+              <span className="card-metric-l">{m.label}</span>
+              <span className="card-metric-v">{m.value}</span>
+            </div>
+          ))}
+        </div>
+        {result === 'loading' && <div className="card-note">Loading…</div>}
+        {result !== 'loading' && result.status === 'none' && <div className="card-note">No game data for this player yet.</div>}
+        {result !== 'loading' && result.status === 'error' && (
+          <div className="card-note">
+            Game data couldn’t be loaded.{' '}
+            <button type="button" className="link-btn" onClick={() => setAttempt((a) => a + 1)}>
+              Try again
+            </button>
+          </div>
+        )}
+        {table && table.categories.length === 0 && <div className="card-note">No categories are selected in League Settings.</div>}
+        {table && table.categories.length > 0 && (
+          <>
+            <div className="card-scroll" tabIndex={0} aria-label="Game by game statistics">
+              <table className="card-table">
+                <thead>
+                  <tr>
+                    <th scope="col" className="card-c-date">Date</th>
+                    <th scope="col" className="card-c-opp">Opp</th>
+                    {table.categories.map((c) => (
+                      <th key={c.id} scope="col" className="card-cat" title={c.title}>
+                        {c.label}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {seasonCells && (
+                    <tr className="card-season-row">
+                      <th scope="row" colSpan={2} className="card-c-label">
+                        <span>FULL SEASON</span>
+                      </th>
+                      {seasonCells.map((x, j) => (
+                        <td key={j} className={x === NOT_AVAILABLE ? 'card-none' : undefined} title={x === NOT_AVAILABLE ? 'Not available' : undefined}>
+                          <span>{x}</span>
+                        </td>
+                      ))}
+                    </tr>
+                  )}
+                  {table.games.map((g, i) => (
+                    <tr key={i} className={g.status === 'p' ? undefined : 'card-off'}>
+                      <th scope="row" className="card-c-date" title={g.date}>
+                        {compactDate(g.date)}
+                      </th>
+                      <th scope="row" className="card-c-opp" title={`${g.date} ${g.home ? 'vs' : '@'} ${g.opponent}`}>
+                        {g.home ? '' : '@'}
+                        {g.opponent}
+                      </th>
+                      {g.cells.map((x, j) => (
+                        <td key={j} className={x === NOT_PLAYED || x === NOT_AVAILABLE ? 'card-none' : undefined} title={x === NOT_PLAYED ? 'Did not play' : x === NOT_AVAILABLE ? 'Not available' : undefined}>
+                          {x}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

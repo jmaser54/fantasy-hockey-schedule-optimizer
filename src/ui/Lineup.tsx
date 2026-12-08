@@ -1,3 +1,4 @@
+import { PlayerName } from './PlayerCard.tsx';
 import { isLeagueComplete } from '../domain/league.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { addDays, easternToday, formatShort, weekday } from '../domain/dates.ts';
@@ -22,7 +23,8 @@ import { opponent } from '../domain/schedule.ts';
 import type { Game, ISODate } from '../domain/types.ts';
 import { lineupGroupTotals } from '../domain/capacity.ts';
 import { useApp, type Window } from './context.ts';
-import { PosBadges, PreferredToggle } from './common.tsx';
+import { PosBadges, PreferredToggle, RosterMismatchNotice } from './common.tsx';
+import { validateRoster } from '../domain/roster.ts';
 import { ScheduleGrid } from './Schedule.tsx';
 
 /**
@@ -55,7 +57,7 @@ function useSeats() {
 }
 
 export function LineupView({ onGoRoster }: { onGoRoster: () => void }) {
-  const { state, selected, windows, lineupPlayers, openSettings } = useApp();
+  const { state, selected, windows, lineupPlayers, openSettings, resolve } = useApp();
   const [view, setView] = useState<PlanView>('schedule');
   const [date, setDate] = useState<ISODate | undefined>(() => firstUpcoming(selected.dates));
   // The open player sheet: a player on a date (the Lineup view's selected day, or a Schedule cell's date).
@@ -122,11 +124,15 @@ export function LineupView({ onGoRoster }: { onGoRoster: () => void }) {
     </div>
   );
 
-  // Shown once above the switcher (2026-11-26): the period cards and the period summary.
+  // Shown once at the top of both views: the period cards and the period summary, which holds the switcher
+  // (2026-11-28 redesign: one compact strip so the schedule starts near the top of the screen).
+  // The saved roster vs the league settings, above the period cards (2026-12-04; My Roster shows the same issues).
+  const savedIssues = validateRoster(state.roster, new Map(state.roster.flatMap((e) => { const p = resolve(e.playerId); return p ? [[e.playerId, p] as const] : []; })), state.league);
   const shared = (
     <>
+      <RosterMismatchNotice issues={savedIssues} onRoster={onGoRoster} onSettings={openSettings} />
       {windows.length > 1 && <SummaryCards />}
-      <PeriodOverview window={selected} date={date} onDate={setDate} part="summary" />
+      <PeriodOverview window={selected} date={date} onDate={setDate} part="summary" switcher={switcher} />
     </>
   );
 
@@ -134,18 +140,11 @@ export function LineupView({ onGoRoster }: { onGoRoster: () => void }) {
     return (
       <div className="stack sg-view">
         {shared}
-        {switcher}
         <section className="panel sg-panel" aria-label={`Schedule for ${selected.name}`}>
           <div className="panel-body sg-panel-body">
             <ScheduleGrid
               window={selected}
               active={sheetAt ?? undefined}
-              selectedDate={date}
-              onDate={(d) => {
-                // A date header opens that day in Set Lineup (the selected day carries both ways).
-                setDate(d);
-                setView('lineup');
-              }}
               onCell={(playerId, d, el) => {
                 opener.current = el;
                 setSheetAt({ playerId, date: d });
@@ -173,7 +172,6 @@ export function LineupView({ onGoRoster }: { onGoRoster: () => void }) {
   return (
     <div className="stack">
       {shared}
-      {switcher}
       <div className="lu">
         <PeriodOverview window={selected} date={date} onDate={setDate} part="calendar" />
         {date && <DayLineup date={date} onPlayer={openPlayer} onFill={openFill} />}
@@ -189,18 +187,24 @@ function SummaryCards() {
   const { windows, selected, dispatch, summarizeWindow, lineupPlayers } = useApp();
   const shown = windows.filter((w) => w.id !== 'custom' || selected.id === 'custom');
   return (
-    <div className="cards">
+    <div className="cards cards-compact">
       {shown.map((w) => {
         const s = summarizeWindow(w);
         const t = lineupGroupTotals(s.players, lineupPlayers);
         const pct = t.all.scheduled ? Math.round((t.all.inLineup / t.all.scheduled) * 100) : 0;
         return (
-          <button key={w.id} className="card" aria-pressed={w.id === selected.id} onClick={() => dispatch({ type: 'select', selection: w.id })}>
+          <button
+            key={w.id}
+            className="card"
+            aria-pressed={w.id === selected.id}
+            aria-label={`${w.name}: ${t.all.inLineup} of ${t.all.scheduled} games fit your lineup`}
+            onClick={() => dispatch({ type: 'select', selection: w.id })}
+          >
             <div className="label">{w.name}</div>
             <div className="big">
-              {t.all.inLineup} <small>of {t.all.scheduled}</small>
+              {t.all.inLineup}
+              <small>/{t.all.scheduled}</small>
             </div>
-            <div className="sub">games fit your lineup</div>
             <div className="meter">
               <div style={{ width: `${pct}%` }} />
             </div>
@@ -219,10 +223,10 @@ const WEEKDAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 const mondayOf = (d: ISODate) => addDays(d, -((new Date(`${d}T12:00:00Z`).getUTCDay() + 6) % 7));
 
 /**
- * The period summary (headline, facts, your-changes bar; shown once above the Team Schedule / Set Lineup
- * switcher since 2026-11-26) or, with part="calendar", the day calendar (Set Lineup's day picker).
+ * The period summary (headline, facts, the Team Schedule / Set Lineup switcher passed in as `switcher`, and the
+ * your-changes bar; shown once above both views) or, with part="calendar", the day calendar (Set Lineup's day picker).
  */
-function PeriodOverview({ window: w, date, onDate, part }: { window: Window; date?: ISODate; onDate: (d: ISODate) => void; part: 'summary' | 'calendar' }) {
+function PeriodOverview({ window: w, date, onDate, part, switcher }: { window: Window; date?: ISODate; onDate: (d: ISODate) => void; part: 'summary' | 'calendar'; switcher?: ReactNode }) {
   const { days, summarizeWindow, lineupPlayers, dispatch } = useApp();
   const seats = useSeats();
   const summary = summarizeWindow(w);
@@ -230,8 +234,6 @@ function PeriodOverview({ window: w, date, onDate, part }: { window: Window; dat
   const perDay = useMemo(() => summarizeDays(w.dates.map((d) => days.get(d)!).filter(Boolean), lineupPlayers, seats), [w.dates, days, lineupPlayers, seats]);
   const byDate = new Map(perDay.map((d) => [d.date, d]));
   const manualDates = perDay.filter((d) => d.manual).map((d) => d.date);
-  const openDays = perDay.filter((d) => d.opportunities.length > 0);
-  const missed = summary.scheduled - summary.usable;
   // Calendar rows Monday–Sunday covering the period; dates outside it stay blank (e.g. gaps between rounds).
   const weeks: (ISODate | null)[][] = [];
   if (w.dates.length) {
@@ -256,45 +258,39 @@ function PeriodOverview({ window: w, date, onDate, part }: { window: Window; dat
       </section>
     );
   return (
-    <section className="panel lu-summary" aria-label="Period overview">
-      <div className="panel-head">
-        <h2>
-          {w.name}: {summary.usable} of {summary.scheduled} scheduled games fit your lineup
-        </h2>
-      </div>
-      <div className="panel-body lu-overview-body">
+    <section className="panel lu-summary" aria-label={`${w.name} overview`}>
+      <div className="lu-summary-text">
+        <div className="panel-head lu-summary-head">
+          {/* The period's name is in the period selector above, so the headline leads with the numbers. */}
+          <h2>
+            <span className="lu-big">
+              {summary.usable} of {summary.scheduled}
+            </span>{' '}
+            scheduled games fit your lineup
+          </h2>
+        </div>
         <p className="lu-facts small">
           Skaters {t.skaters.inLineup}/{t.skaters.scheduled} · Goalies {t.goalies.inLineup}/{t.goalies.scheduled}
-          {missed > 0 && <> · {missed} not in your lineup</>}
-          {openDays.length > 0 && (
-            <>
-              {' '}
-              · <span className="lu-open-text">open spots on {openDays.length} day{openDays.length === 1 ? '' : 's'}</span>
-            </>
-          )}
         </p>
-        {manualDates.length > 0 && (
-          <div className="lu-manual-bar">
-            <span className="badge manual" title="Days where you changed the lineup. Other days are fully optimized.">
-              Your changes on {manualDates.length} day{manualDates.length === 1 ? '' : 's'}
-              {summary.usable < summary.optimalUsable ? ` · optimal ${summary.optimalUsable}` : ''}
-            </span>
-            {perDay.some((d) => d.hasIssues) && (
-              <button className="badge warn" style={{ border: 0, cursor: 'pointer' }} onClick={() => onDate(perDay.find((d) => d.hasIssues)!.date)}>
-                {perDay.filter((d) => d.hasIssues).length} day{perDay.filter((d) => d.hasIssues).length === 1 ? ' has' : 's have'} changes that no longer apply
-              </button>
-            )}
-            <button
-              className="btn small"
-              onClick={() => {
-                if (confirm('Revert lineup changes?')) dispatch({ type: 'clearManual', dates: manualDates });
-              }}
-            >
-              Reset {w.name} to Optimal
-            </button>
-          </div>
-        )}
       </div>
+      {switcher}
+      {manualDates.length > 0 && (
+        <div className="lu-manual-bar">
+          {perDay.some((d) => d.hasIssues) && (
+            <button className="badge warn" style={{ border: 0, cursor: 'pointer' }} onClick={() => onDate(perDay.find((d) => d.hasIssues)!.date)}>
+              {perDay.filter((d) => d.hasIssues).length} day{perDay.filter((d) => d.hasIssues).length === 1 ? ' has' : 's have'} changes that no longer apply
+            </button>
+          )}
+          <button
+            className="btn small"
+            onClick={() => {
+              if (confirm('Revert lineup changes?')) dispatch({ type: 'clearManual', dates: manualDates });
+            }}
+          >
+            Reset {w.name} to Optimal
+          </button>
+        </div>
+      )}
     </section>
   );
 }
@@ -317,8 +313,8 @@ function DayTile({ s, selected, onClick }: { s: DaySummary; selected: boolean; o
       <span className="lu-day-bar">
         <span style={{ width: `${pct}%` }} />
       </span>
-      {/* Crimson dot + bar: an avoidable benching; pale yellow tile (no dot): games that don't fit (2026-11-26). */}
-      {s.attention === 'avoidable' && <span className="lu-dot lu-day-dot" aria-hidden="true" />}
+      {/* Crimson dot + bar: an avoidable benching; yellow dot + bar (2026-11-28; was a pale yellow tile): games that don't fit. */}
+      {s.attention && <span className={`lu-dot lu-day-dot ${s.attention === 'capacity' ? 'lu-dot-capacity' : ''}`} aria-hidden="true" />}
     </button>
   );
 }
@@ -382,7 +378,7 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
         >
           <span className={`lu-pos ${cls}`}>{posLabel}</span>
           <span className="lu-name">
-            {p.name}
+            <PlayerName nhlId={p.nhlId} name={p.name} inButton />
             {kind !== 'starter' && <PosBadges positions={p.positions} />}
           </span>
           <span className={`lu-game ${m.game ? '' : 'muted'}`}>
@@ -423,7 +419,7 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
             {open.map(({ p, option }) => (
               <div key={p.id} className="lu-open-row">
                 <span>
-                  <b>{p.name}</b> {matchupOf(day, p.id).text}
+                  <b><PlayerName nhlId={p.nhlId} name={p.name} /></b> {matchupOf(day, p.id).text}
                   {option ? <span className="small muted"> · fits at {option.seatLabel}</span> : null}
                 </span>
                 {option && (
@@ -571,7 +567,7 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
   const when = `${weekday(date)} ${formatShort(date)}`;
   const title = (
     <>
-      <b>{p.name}</b> <PosBadges positions={p.positions} />
+      <b><PlayerName nhlId={p.nhlId} name={p.name} /></b> <PosBadges positions={p.positions} />
       <div className="small muted">
         {teams.get(p.team)?.name ?? p.team} · {when}: {m.text}
       </div>
@@ -690,16 +686,29 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
                 Replace with <b>{name(o.inId)}</b>
               </span>
               <span className="small">
-                {o.gain ? <span className="gain-text">Gain {matchupOf(day, o.inId).text}</span> : <span className="muted">No game gained</span>} ·{' '}
+                {/* The consequence only (2026-11-28: "No game gained" removed). */}
+                {o.gain && (
+                  <>
+                    <span className="gain-text">Gain {matchupOf(day, o.inId).text}</span> ·{' '}
+                  </>
+                )}
                 {o.lose ? <span className="lose-text">Give up {m.text}</span> : <span className="muted">no game given up</span>}
                 {o.net !== 0 && <b className={o.net > 0 ? 'gain-text' : 'lose-text'}> ({o.net > 0 ? '+1' : '−1'} game)</b>}
               </span>
             </button>
           ))}
           {bench && (
-            <button className="option-btn lose" onClick={() => act(bench.next)}>
-              <span>
-                Remove from lineup <span className="small muted">· {m.game ? 'gives up this game' : 'no game'}</span>
+            <button className="option-btn" onClick={() => act(bench.next)}>
+              {/* Same layout as the replacement actions (2026-11-28): the action, then the game consequence. */}
+              <span>Move to Bench</span>
+              <span className="small">
+                {m.game ? (
+                  <>
+                    <span className="lose-text">Give up {m.text}</span> <b className="lose-text">(−1 game)</b>
+                  </>
+                ) : (
+                  <span className="muted">no game given up</span>
+                )}
               </span>
             </button>
           )}
@@ -719,7 +728,6 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
               >
                 <span>
                   Start instead of <b>{name(o.outId!)}</b> at {o.seatLabel}
-                  {o.suggested && <span className="badge good" style={{ marginLeft: 6 }}>Suggested</span>}
                 </span>
                 <span className="small">
                   <span className="gain-text">Gain {m.text}</span> · <span className="lose-text">Give up {matchupOf(day, o.outId!).text}</span>

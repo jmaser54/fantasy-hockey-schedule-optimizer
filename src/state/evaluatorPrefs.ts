@@ -2,7 +2,7 @@ import { HISTORICAL_SEASONS } from '../data/format.ts';
 import { DEFAULT_BENCHMARK, DEFAULT_RANKING_MIN_GP, SEASON_GAMES, type BenchmarkChoice } from '../domain/evaluator.ts';
 
 /**
- * Player Evaluator preferences: comparison players, the selected benchmark, the rankings'
+ * Player Evaluator preferences: pinned players (which also serve as the comparison players, 2026-12-01), the selected benchmark, the rankings'
  * minimum games played, and the selected season with its completed-season benchmark (2026-11-22). Kept in their own
  * browser-storage key, separate from the saved fantasy roster (`playoff-optimizer:v1`), so changing
  * them never touches the roster and the roster's persistence model is unchanged. The live and testing
@@ -20,12 +20,17 @@ export function evaluatorPrefsKeyFor(baseUrl: string): string {
   return /\/fantasy-hockey-schedule-optimizer-testing\/$/.test(baseUrl) ? 'playoff-evaluator-testing:v1' : 'playoff-evaluator:v1';
 }
 export const EVALUATOR_PREFS_KEY = evaluatorPrefsKeyFor((import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/');
-export const EVALUATOR_PREFS_VERSION = 2;
+/** Version 3 (2026-12-01): the rankings' Min GP default became 0 and 0 is a valid value; a version-2 save always carried the old default 10, so it is not read as a choice. */
+export const EVALUATOR_PREFS_VERSION = 3;
 
 export interface EvaluatorPrefs {
   version: number;
-  /** NHL ids of comparison players, in the order added. Not part of the fantasy roster. */
-  comparisons: number[];
+  /**
+   * NHL ids of pinned players (2026-11-30), in the order pinned: shown first in My Players and Player Rankings. Shared by both tables; not part of the roster.
+   * Since 2026-12-01 this is the only list: the "Compare a player" search pins, and the pinned players that are not on your roster are the comparison players
+   * (the benchmark's "Comparison player" choice). Saves from before then had a separate `comparisons` list; it is folded into this one when read.
+   */
+  pinned: number[];
   benchmark: BenchmarkChoice;
   /** League-wide rankings leave out skaters below this many games. */
   minGamesPlayed: number;
@@ -38,7 +43,7 @@ export interface EvaluatorPrefs {
 export type HistoricalBasis = 'full-season' | 'per-game';
 
 export function defaultEvaluatorPrefs(): EvaluatorPrefs {
-  return { version: EVALUATOR_PREFS_VERSION, comparisons: [], benchmark: DEFAULT_BENCHMARK, minGamesPlayed: DEFAULT_RANKING_MIN_GP, season: null, historicalBasis: 'full-season' };
+  return { version: EVALUATOR_PREFS_VERSION, pinned: [], benchmark: DEFAULT_BENCHMARK, minGamesPlayed: DEFAULT_RANKING_MIN_GP, season: null, historicalBasis: 'full-season' };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -49,6 +54,8 @@ function loadBenchmark(v: unknown): BenchmarkChoice | undefined {
   if (v.kind === 'league-max') return { kind: 'league-max' };
   if (v.kind === 'roster-max') return { kind: 'roster-max' };
   if (v.kind === 'per-game') return { kind: 'per-game' };
+  if (v.kind === 'per-60') return { kind: 'per-60' };
+  if (v.kind === 'none') return { kind: 'none' };
   if (v.kind === 'player' && isId(v.nhlId)) return { kind: 'player', nhlId: v.nhlId };
   if (v.kind === 'custom' && Number.isInteger(v.gamesPlayed) && (v.gamesPlayed as number) >= 1) return { kind: 'custom', gamesPlayed: v.gamesPlayed as number };
   return undefined;
@@ -65,29 +72,42 @@ export function parseEvaluatorPrefs(raw: string | null): EvaluatorPrefs {
     return base;
   }
   if (!isObj(data)) return base;
-  const comparisons = Array.isArray(data.comparisons) ? [...new Set(data.comparisons.filter(isId))] : base.comparisons;
+  // Older saves kept comparison players apart from pins: they become pins (after the existing ones, in their order).
+  const pinned = [...new Set([...(Array.isArray(data.pinned) ? data.pinned.filter(isId) : []), ...(Array.isArray(data.comparisons) ? data.comparisons.filter(isId) : [])])];
   const minGp = data.minGamesPlayed;
-  const minGamesPlayed = Number.isInteger(minGp) && (minGp as number) >= 1 && (minGp as number) <= SEASON_GAMES ? (minGp as number) : base.minGamesPlayed;
+  const minGamesPlayed = typeof data.version === 'number' && data.version >= 3 && Number.isInteger(minGp) && (minGp as number) >= 0 && (minGp as number) <= SEASON_GAMES ? (minGp as number) : base.minGamesPlayed;
   let benchmark = loadBenchmark(data.benchmark) ?? base.benchmark;
   if (benchmark.kind === 'roster-max' && !(typeof data.version === 'number' && data.version >= 2)) benchmark = base.benchmark;
   // A season that is no longer offered (or anything unreadable) falls back to the current season.
   const season = typeof data.season === 'string' && HISTORICAL_SEASONS.some((h) => h.season === data.season) ? data.season : null;
   const historicalBasis: HistoricalBasis = data.historicalBasis === 'per-game' ? 'per-game' : 'full-season';
-  return { ...base, comparisons, benchmark, minGamesPlayed, season, historicalBasis };
+  return { ...base, pinned, benchmark, minGamesPlayed, season, historicalBasis };
 }
 
 /**
- * Remove every comparison player. The saved roster is a different key and is never touched. If the
- * benchmark was one of the cleared players, it returns to the default (league max).
+ * Clear the whole shared pinned list (2026-12-01), however each player got there (the pin control or the compare search). The saved roster is a
+ * different key and is never touched. If the benchmark was a pinned player, it returns to the default (league max).
  */
-export function clearComparisons(prefs: EvaluatorPrefs): EvaluatorPrefs {
-  return { ...prefs, comparisons: [], benchmark: prefs.benchmark.kind === 'player' ? DEFAULT_BENCHMARK : prefs.benchmark };
+export function clearPinned(prefs: EvaluatorPrefs): EvaluatorPrefs {
+  return { ...prefs, pinned: [], benchmark: prefs.benchmark.kind === 'player' ? DEFAULT_BENCHMARK : prefs.benchmark };
+}
+
+/** Pin a player (appended, so pins keep the order they were made in); one already pinned stays where it is. Used by the compare search. */
+export function pinPlayer(prefs: EvaluatorPrefs, nhlId: number): EvaluatorPrefs {
+  return prefs.pinned.includes(nhlId) ? prefs : { ...prefs, pinned: [...prefs.pinned, nhlId] };
+}
+
+/** Pin a player (appended, so pins keep the order they were made in), or unpin one that is pinned (a benchmark that was that player returns to league max). */
+export function togglePin(prefs: EvaluatorPrefs, nhlId: number): EvaluatorPrefs {
+  if (!prefs.pinned.includes(nhlId)) return pinPlayer(prefs, nhlId);
+  const benchmark = prefs.benchmark.kind === 'player' && prefs.benchmark.nhlId === nhlId ? DEFAULT_BENCHMARK : prefs.benchmark;
+  return { ...prefs, pinned: prefs.pinned.filter((x) => x !== nhlId), benchmark };
 }
 
 export function serializeEvaluatorPrefs(prefs: EvaluatorPrefs): string {
   return JSON.stringify({
     version: EVALUATOR_PREFS_VERSION,
-    comparisons: prefs.comparisons,
+    pinned: prefs.pinned,
     benchmark: prefs.benchmark,
     minGamesPlayed: prefs.minGamesPlayed,
     season: prefs.season,
