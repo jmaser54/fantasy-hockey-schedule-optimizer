@@ -1,7 +1,7 @@
 /**
  * Live-only guards for the V1 promotion (the Testing repository has the producer instead, so this file is not part of Testing).
  * They pin what the production Live repository must keep: the single coordinated data consumer and no old refresh, a safe write switch, narrow
- * permissions, an observable rejection, a deploy tied to the data commit, Live's analytics tag, no Testing robots tag, no canonical tag
+ * permissions, an observable rejection, a deploy tied to the data commit, Live's analytics tag, no Testing robots tag, the canonical link
  * (until the custom-domain rollout) and the Formspree contact endpoint.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -95,9 +95,10 @@ describe('Live production build invariants', () => {
     expect(html.match(/G-NYB64MVCVE/g)).toHaveLength(2);
     expect(html).not.toContain('G-T0YYP0GJSY');
   });
-  it('carries no robots tag and no canonical link (canonical waits for the custom-domain / SEO rollout); the robots tag exists only for a "-testing" repository', () => {
+  it('carries no robots tag and a canonical link for its own address; the robots tag exists only for a "-testing" repository', () => {
     expect(fillSiteUrls(html, LIVE)).not.toMatch(/name="robots"|noindex/);
-    expect(fillSiteUrls(html, LIVE)).not.toContain('rel="canonical"');
+    expect(fillSiteUrls(html, LIVE)).toContain('<link rel="canonical" href="https://jmaser54.github.io/fantasy-hockey-schedule-optimizer/" />');
+    expect(fillSiteUrls(html, { ...LIVE, SITE_URL: 'https://playoffplanner.com/' })).toContain('<link rel="canonical" href="https://playoffplanner.com/" />');
     expect(fillSiteUrls(html, TESTING)).toContain('noindex, nofollow');
     expect(fillSiteUrls(html, LIVE)).toContain('property="og:url" content="https://jmaser54.github.io/fantasy-hockey-schedule-optimizer/"');
   });

@@ -65,6 +65,6 @@ describe('brand assets', () => {
     expect(html).toContain('og:title" content="Your fantasy hockey companion"');
     expect(html).toContain('twitter:title" content="Your fantasy hockey companion"');
     expect(html.match(/rel="(?:icon|apple-touch-icon)"[^>]*href="\/[^"]+\?v=2"/g)).toHaveLength(5);
-    for (const needle of ['rel="manifest"', 'rel="apple-touch-icon"', 'og:image"', 'og:image:width" content="1200"', 'og:image:height" content="630"', 'og:image:type" content="image/png"', 'og:site_name', 'twitter:image"', 'twitter:title', 'twitter:description', 'summary_large_image']) expect(html).toContain(needle);
+    for (const needle of ['rel="manifest"', 'rel="apple-touch-icon"', 'rel="canonical"', 'og:image"', 'og:image:width" content="1200"', 'og:image:height" content="630"', 'og:image:type" content="image/png"', 'og:site_name', 'twitter:image"', 'twitter:title', 'twitter:description', 'summary_large_image']) expect(html).toContain(needle);
   });
 });
