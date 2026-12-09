@@ -2005,6 +2005,72 @@ try {
       const proj = await rows(pg);
       if (proj.map((r) => r.cat).join(',') !== 'G,A,PTS,SOG,HIT,ATOI') fail(`trade lab: rows ${proj.map((r) => r.cat)}`);
       for (const r of proj.filter((q) => q.cat !== 'ATOI')) if (Math.abs(num(r.net) - (num(r.inn) - num(r.out))) > 0.11) fail(`trade lab: ${r.cat} net ${r.net} != ${r.inn} - ${r.out}`);
+      // Category comparison summary (2026-12-08): the same totals and changes as Projected Production, columns aligned, one scroll container, record = better / worse / unchanged.
+      {
+        const sm = await pg.locator('.tcs').evaluate((el) => {
+          const th = [...el.querySelectorAll('tr.tcs-head th.tcs-num')], imp = [...el.querySelectorAll('tfoot td[data-impact]')], r = (e) => e.getBoundingClientRect();
+          const side = (k) => [...el.querySelectorAll(`tbody tr[data-side="${k}"] td.tcs-num`)];
+          return {
+            cats: th.map((e) => e.textContent), out: side('out').map((e) => e.innerText), inn: side('in').map((e) => e.innerText), impact: imp.map((e) => e.innerText),
+            tones: imp.map((e) => (e.querySelector('.delta-pos') ? 'good' : e.querySelector('.delta-neg') ? 'bad' : 'even')),
+            bold: [side('out').map((e) => !!e.querySelector('b')), side('in').map((e) => !!e.querySelector('b'))],
+            // Desktop: category columns line up (heading, both totals, impact figure). Phones (<= 560px, the transposed layout): categories are rows, so each row's label, both totals and the impact figure share a top, in that left-to-right order.
+            phone: window.innerWidth <= 560,
+            aligned: window.innerWidth <= 560
+              ? th.every((e, i) => [side('out')[i], side('in')[i], imp[i]].every((c) => Math.abs(r(c).top - r(e).top) < 0.6 && Math.abs(r(c).height - r(e).height) < 0.6)) && th.every((e, i) => r(e).right <= r(side('out')[i]).left + 0.6 && r(side('out')[i]).right <= r(side('in')[i]).left + 0.6 && r(side('in')[i]).right <= r(imp[i]).left + 0.6)
+              : th.every((e, i) => Math.abs(r(e).left - r(imp[i]).left) < 0.6 && Math.abs(r(e).width - r(imp[i]).width) < 0.6 && Math.abs(r(e).left - r(side('out')[i]).left) < 0.6),
+            record: el.querySelector('[data-record]')?.textContent, tables: el.querySelectorAll('table').length, names: [...el.querySelectorAll('tbody tr[data-side] th.tcs-names')].map((e) => e.innerText),
+            overflowPage: document.documentElement.scrollWidth > window.innerWidth + 1, scrollable: el.scrollWidth > el.clientWidth + 1,
+          };
+        });
+        const want = proj.filter((q) => q.cat !== 'ATOI');
+        if (sm.cats.join(',') !== want.map((q) => q.cat).join(',')) fail(`trade lab at ${width}px: summary categories ${sm.cats} != ${want.map((q) => q.cat)}`);
+        want.forEach((q, i) => {
+          const want0 = q.net.split('\n')[0]; // a real change that rounds to zero keeps its sign in the summary ("+0.0" / "−0.0"); Projected Production shows plain "0.0"
+          if (sm.out[i] !== q.out || sm.inn[i] !== q.inn || !(sm.impact[i] === want0 || (/^0\.0+$/.test(want0) && /^[+−]0\.0+$/.test(sm.impact[i])))) fail(`trade lab at ${width}px: summary ${q.cat} ${sm.out[i]} / ${sm.inn[i]} / ${sm.impact[i]} != Projected Production ${q.out} / ${q.inn} / ${q.net}`);
+          const d = num(sm.inn[i]) - num(sm.out[i]);
+          if (Math.abs(d) >= 0.11 && (sm.bold[1][i] !== (d > 0) || sm.bold[0][i] !== (d < 0))) fail(`trade lab at ${width}px: summary ${q.cat} bolds the wrong total (${sm.bold[0][i]}/${sm.bold[1][i]} for ${sm.out[i]} vs ${sm.inn[i]})`);
+          if (sm.tones[i] === 'even' && (sm.bold[0][i] || sm.bold[1][i])) fail(`trade lab at ${width}px: summary ${q.cat} bolds a tied category`);
+        });
+        const cnt = (t) => sm.tones.filter((x) => x === t).length;
+        if (sm.record !== `${cnt('good')}–${cnt('bad')}–${cnt('even')}`) fail(`trade lab at ${width}px: summary record ${sm.record} does not match the impact colors ${sm.tones}`);
+        // Presentation (2026-12-08): the headings, the record in the last column, centred across the whole shaded table including the header (one cell spanning the header and both rows, no pill), its color from wins vs losses, no blue surface.
+        const pres = await pg.locator('.tcs').evaluate((el) => {
+          const r = el.querySelector('[data-record]'), rc = r.getBoundingClientRect(), rows = [...el.querySelectorAll('tbody tr[data-side]')].map((e) => e.getBoundingClientRect());
+          const head = el.querySelector('tr.tcs-head').getBoundingClientRect(), cells = [...el.querySelectorAll('tr.tcs-head > *')], lastCell = cells[cells.length - 1].getBoundingClientRect(), tbl = el.querySelector('table').getBoundingClientRect();
+          return { lastCol: cells[cells.length - 1].querySelector('[data-record]') !== null, rightmost: Math.abs(lastCell.right - tbl.right) < 1, mid: rc.top + rc.height / 2, groups: (head.top + rows[1].bottom) / 2, rows: rows.length, color: getComputedStyle(r).color, bg: getComputedStyle(r).backgroundColor, fs: parseFloat(getComputedStyle(r).fontSize), state: r.dataset.state, cell: getComputedStyle(el.querySelector('tbody td.tcs-num')).backgroundColor, footBg: getComputedStyle(el.querySelector('tfoot td.tcs-num')).backgroundColor, h: el.closest('.tcs-section')?.querySelector('h3')?.textContent, hs: [...document.querySelectorAll('.tl-top h3')].map((h) => h.textContent), rowspan: el.querySelector('tbody td.tcs-recc')?.getAttribute('rowspan'), recBg: getComputedStyle(el.querySelector('tbody td.tcs-recc')).backgroundColor, phone: window.innerWidth <= 560, recTop: rc.top + rc.height / 2, headTop: (() => { const n = el.querySelector('tr.tcs-head > th.tcs-names').getBoundingClientRect(); return n.top + n.height / 2; })(), recLeft: rc.left, shadeRight: Math.max(...[...el.querySelectorAll('tbody td.tcs-num')].map((e) => e.getBoundingClientRect().right)), names: [...el.querySelectorAll('tbody tr[data-side] th.tcs-names')].map((e) => e.getBoundingClientRect().width), scrollable: el.scrollWidth > el.clientWidth + 1 };
+        });
+        // Desktop: the record is the last column, centred on the whole table including the header. Phones: the table is transposed, so the record tops the impact column, right of the shaded surface, and nothing scrolls sideways.
+        if (!pres.phone && Math.abs(pres.mid - pres.groups) > 1.5) fail(`trade lab at ${width}px: the record is not centred across the whole shaded table (${pres.mid} vs ${pres.groups})`);
+        if (!pres.phone && (!pres.lastCol || !pres.rightmost)) fail(`trade lab at ${width}px: the record is not in the rightmost column`);
+        if (pres.phone && (!pres.lastCol || pres.recLeft < pres.shadeRight - 0.6 || Math.abs(pres.recTop - pres.headTop) > 1.5 || pres.scrollable)) fail(`trade lab at ${width}px: the phone layout's record is misplaced or the table scrolls ${JSON.stringify({ recLeft: pres.recLeft, shadeRight: pres.shadeRight, recTop: pres.recTop, headTop: pres.headTop, scrollable: pres.scrollable })}`);
+        if (pres.phone && pres.names.some((w) => w < 60)) fail(`trade lab at ${width}px: the side labels are too narrow ${pres.names}`);
+        // Refinements 2026-12-09: the production controls sit with Projected Production (top) and not in Projection Breakdown; on phones the impact figures are centred under the record and each
+        // category label is centred on its row's values; the Games in Your Lineup numbers are proportionate.
+        const ref = await pg.evaluate(() => {
+          const q = (e) => e.getBoundingClientRect(), c = (e) => ({ x: q(e).left + q(e).width / 2, y: q(e).top + q(e).height / 2 });
+          const imp = [...document.querySelectorAll('.tcs tfoot td[data-impact] > *')], rec = document.querySelector('.tcs [data-record]'), lbl = [...document.querySelectorAll('.tcs tr.tcs-head th.tcs-num')], val = [...document.querySelectorAll('.tcs tbody tr[data-side="out"] td.tcs-num')];
+          const txt = (e) => { const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect(); };
+          return {
+            phone: innerWidth <= 560, inTop: !!document.querySelector('.tcs-section .impact-window'), inBreakdown: !!document.querySelector('.tl-production .impact-window, .tl-production .impact-custom'),
+            before: !!(document.querySelector('.tcs-section .impact-window').compareDocumentPosition(document.querySelector('.tl-production')) & Node.DOCUMENT_POSITION_FOLLOWING),
+            dx: Math.max(...imp.map((e) => Math.abs(c(e).x - c(rec).x))), dy: Math.max(...lbl.map((e, i) => { const t = txt(e), v = txt(val[i]); return Math.abs(t.top + t.height / 2 - (v.top + v.height / 2)); })),
+            fs: [...document.querySelectorAll('.lu-stat b')].map((e) => parseFloat(getComputedStyle(e).fontSize)),
+          };
+        });
+        if (!ref.inTop || ref.inBreakdown || !ref.before) fail(`trade lab at ${width}px: the production controls are not with Projected Production only ${JSON.stringify(ref)}`);
+        if (ref.phone && ref.dx > 1.5) fail(`trade lab at ${width}px: the impact figures are not centred under the record (off by ${ref.dx})`);
+        if (ref.phone && ref.dy > 1.5) fail(`trade lab at ${width}px: a category label is not vertically centred on its values (off by ${ref.dy})`);
+        if (ref.fs.length !== 3 || ref.fs.some((f) => f > 24 || f < 18)) fail(`trade lab at ${width}px: the Current / Proposed / Change numbers are ${ref.fs}px`);
+        if (pres.recBg !== 'rgba(0, 0, 0, 0)') fail(`trade lab at ${width}px: the record cell is inside the shaded surface (${pres.recBg})`);
+        const wantColor = { good: 'rgb(17, 132, 91)', bad: 'rgb(190, 18, 60)', even: 'rgb(15, 23, 42)' }[pres.state];
+        if (pres.color !== wantColor || pres.bg !== 'rgba(0, 0, 0, 0)' || pres.fs < 18 || pres.rowspan !== '3') fail(`trade lab at ${width}px: the record style ${JSON.stringify(pres)}`);
+        if (pres.cell === 'rgb(227, 239, 251)' || pres.footBg !== 'rgba(0, 0, 0, 0)') fail(`trade lab at ${width}px: the summary surface ${pres.cell} / impact row ${pres.footBg}`);
+        if (pres.h !== 'Projected Production' || !pres.hs.includes('Projection Breakdown') || pres.hs.filter((h) => h === 'Projected Production').length !== 1) fail(`trade lab at ${width}px: section headings ${JSON.stringify(pres.hs)}`);
+        if (!sm.aligned) fail(`trade lab at ${width}px: the summary's headings, totals and impact figures are not aligned`);
+        if (sm.tables !== 1 || sm.overflowPage) fail(`trade lab at ${width}px: the summary is ${sm.tables} tables or the page scrolls sideways (${sm.overflowPage})`);
+        if (sm.names.join('|') !== `${nameOf(sk[0])}|${nameOf(sk[2])}`) fail(`trade lab at ${width}px: the summary names ${JSON.stringify(sm.names)}`);
+      }
       if (await pg.getByText('Production per Game').count() || await pg.locator('.info-btn, .infotip').count()) fail('trade lab: a removed element is back');
       if (!/Season rate \(\d{4}–\d{2}\) × games remaining in/.test(await pg.locator('.impact-basis').innerText()) || /from [A-Z][a-z]{2} \d/.test(await pg.locator('.impact-basis').innerText())) fail(`trade lab: the basis line reads ${JSON.stringify(await pg.locator('.impact-basis').innerText())}`);
       // The production basis (2026-12-07): Season, Last Season and Custom, in that order; Season is the default. A basis changes the production, never the games; Edit Trade keeps the selection and the basis.
@@ -2013,7 +2079,7 @@ try {
       if ((await pg.locator('.impact-window[aria-label="Production basis"] button[aria-pressed="true"]').allTextContents()).join() !== 'Season') fail('trade lab: Season is not the default production basis');
       if (await pg.getByLabel('Custom production days').count()) fail('trade lab: the Custom day box shows although Custom is not selected');
       const gamesBefore = [await gamesOf(pg, out), await gamesOf(pg, inc)];
-      const geo = () => pg.evaluate(() => { const bs = [...document.querySelectorAll('.impact-window[aria-label="Production basis"] button')].map((b) => b.getBoundingClientRect()); const t = document.querySelector('.impact-window').getBoundingClientRect(), c = document.querySelector('.impact-custom')?.getBoundingClientRect(), card = document.querySelector('.tl-production'), cr = card.getBoundingClientRect(), pad = parseFloat(getComputedStyle(card).paddingRight); return { h: bs.map((b) => Math.round(b.height)).join('/'), w: bs.map((b) => Math.round(b.width)).join('/'), tTop: Math.round(t.top + scrollY), tLeft: Math.round(t.left), customLeft: c ? Math.round(c.left) : null, customRight: c ? Math.round(c.right) : null, customTop: c ? Math.round(c.top + scrollY) : null, inner: Math.round(cr.right - pad), doc: document.documentElement.scrollHeight, row: Math.round(document.querySelector('.pp-row').getBoundingClientRect().top + scrollY) }; });
+      const geo = () => pg.evaluate(() => { const bs = [...document.querySelectorAll('.impact-window[aria-label="Production basis"] button')].map((b) => b.getBoundingClientRect()); const t = document.querySelector('.impact-window').getBoundingClientRect(), c = document.querySelector('.impact-custom')?.getBoundingClientRect(), card = document.querySelector('.tcs-section'), cr = card.getBoundingClientRect(), pad = parseFloat(getComputedStyle(card).paddingRight); return { h: bs.map((b) => Math.round(b.height)).join('/'), w: bs.map((b) => Math.round(b.width)).join('/'), tTop: Math.round(t.top + scrollY), tLeft: Math.round(t.left), customLeft: c ? Math.round(c.left) : null, customRight: c ? Math.round(c.right) : null, customTop: c ? Math.round(c.top + scrollY) : null, inner: Math.round(cr.right - pad), doc: document.documentElement.scrollHeight, row: Math.round(document.querySelector('.pp-row').getBoundingClientRect().top + scrollY) }; });
       const geoSeason = await geo();
       // Stationary (2026-12-07): with the toggle mid-screen, choosing a basis whose statistics still have to load must not move the viewport (the results used to collapse to a one-line message and the browser clamped the scroll).
       await pg.evaluate(() => scrollBy(0, document.querySelector('.impact-window').getBoundingClientRect().top - 300));
@@ -2090,10 +2156,11 @@ try {
         }
         await pg.getByRole('button', { name: 'This Week', exact: true }).click();
       }
+      // The category summary (2026-12-08) is the one results table allowed an inner horizontal scroll (its columns and impact row scroll together); the page itself must still not.
       const ov1 = await pg.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-      const wraps1 = await pg.locator('.tl-results .table-wrap').evaluateAll((els) => els.map((e) => e.scrollWidth - e.clientWidth));
+      const wraps1 = await pg.locator('.tl-results .table-wrap:not(.tcs)').evaluateAll((els) => els.map((e) => e.scrollWidth - e.clientWidth));
       if (ov1 > 0 || wraps1.some((w) => w > 1)) {
-        const detail = await pg.locator('.tl-results .table-wrap').evaluateAll((els) => els.map((e) => ({ table: e.querySelector('table')?.className, client: e.clientWidth, scroll: e.scrollWidth, cells: [...e.querySelectorAll('tr:first-child > *, tr:nth-child(2) > *')].map((c) => `${c.textContent}:${Math.round(c.getBoundingClientRect().width)}`), font: getComputedStyle(e).fontFamily })));
+        const detail = await pg.locator('.tl-results .table-wrap:not(.tcs)').evaluateAll((els) => els.map((e) => ({ table: e.querySelector('table')?.className, client: e.clientWidth, scroll: e.scrollWidth, cells: [...e.querySelectorAll('tr:first-child > *, tr:nth-child(2) > *')].map((c) => `${c.textContent}:${Math.round(c.getBoundingClientRect().width)}`), font: getComputedStyle(e).fontFamily })));
         fail(`trade lab results scroll sideways at ${width}px: page ${ov1}, tables ${wraps1} ${JSON.stringify(detail)}`);
       }
       // Multi-player trade with a goalie: drop two skaters and a goalie, add two skaters and a goalie. Each side is the sum of its players' own rate x own games.

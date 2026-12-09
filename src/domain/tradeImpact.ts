@@ -224,3 +224,54 @@ export function formatDelta(id: string, x: number, lower: boolean, mode: 'rate' 
   }
   return { text: signed(r, text), tone: r === 0 ? 'even' : r > 0 !== lower ? 'good' : 'bad' };
 }
+
+// ----- category comparison summary (2026-12-08) -----
+
+/** One category of the summary: both sides' projected totals and the change, all read from a `ProjectedRow` (no calculation of its own). */
+export interface SummaryColumn {
+  id: string;
+  label: string;
+  title: string;
+  /** Each side's projected total (null: not available, shown "n/a"). */
+  out: N;
+  incoming: N;
+  /** The change in the user's projected total, `net` (incoming minus outgoing, from the unrounded totals). `tone` is decided from that unrounded change (reversed for fewer-is-better categories); `text` is only its display, signed from the unrounded change, so a small real change reads "+0.0" / "\u22120.0" and keeps its color. Null when a total is n/a. */
+  delta: { text: string; tone: Tone } | null;
+  /** The side with the better total, decided from the unrounded totals (the same change as `delta.tone`); null only for a genuine tie or when a total is n/a. */
+  winner: 'out' | 'in' | null;
+}
+export interface CategorySummary {
+  columns: SummaryColumn[];
+  /** Categories the trade improves ('in' wins) / worsens ('out' wins) / leaves unchanged, among the categories with both totals. */
+  record: { wins: number; losses: number; ties: number };
+}
+
+/** Differences below this are floating-point noise from summing rate x games (about 1e-15), not a real change: two totals that agree up to it are a genuine tie. Far below any displayed digit. */
+const TIE_EPSILON = 1e-9;
+
+/**
+ * The category comparison of a projected trade, from the existing rows' unrounded totals and net (ATOI, an average with no projected total, left out). Winner, tone, record and sign
+ * are decided on the unrounded change; rounding (`formatDelta`) only produces the text afterwards.
+ */
+export function categorySummary(rows: readonly ProjectedRow[]): CategorySummary {
+  const columns: SummaryColumn[] = [];
+  const record = { wins: 0, losses: 0, ties: 0 };
+  for (const r of rows) {
+    if (r.kind === 'average') continue;
+    let delta: SummaryColumn['delta'] = null;
+    let winner: SummaryColumn['winner'] = null;
+    if (r.net !== null) {
+      const tone: Tone = Math.abs(r.net) <= TIE_EPSILON ? 'even' : r.net > 0 !== r.lower ? 'good' : 'bad';
+      const shown = formatDelta(r.id, r.net, r.lower, 'total').text;
+      // A real change that rounds to zero keeps its direction in the sign (formatDelta shows plain "0.0").
+      const text = tone !== 'even' && !/^[+\u2212]/.test(shown) ? `${r.net > 0 ? '+' : '\u2212'}${shown}` : shown;
+      delta = { text, tone };
+      winner = tone === 'good' ? 'in' : tone === 'bad' ? 'out' : null;
+      if (tone === 'good') record.wins++;
+      else if (tone === 'bad') record.losses++;
+      else record.ties++;
+    }
+    columns.push({ id: r.id, label: r.label, title: r.title, out: r.out, incoming: r.incoming, delta, winner });
+  }
+  return { columns, record };
+}
