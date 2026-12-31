@@ -47,9 +47,17 @@ export interface LineupPlayer {
   /** Effective fantasy eligibility (overrides already applied). */
   positions: Position[];
   onIr: boolean;
+  /**
+   * From this date on the player is out of the DEFAULT lineup because his effective injury status says so (2026-12-15). An availability default, not IR and not a restriction: a start or an
+   * exact lineup the user sets still seats him, and dates before it are untouched (history stays as played). Absent: no injury default.
+   */
+  outFrom?: ISODate;
   /** Gets lineup spots first when players compete for them. */
   preferred?: boolean;
 }
+
+/** Is the player out of the default lineup on this date (injury default; see `LineupPlayer.outFrom`)? */
+export const isOutOn = (p: Pick<LineupPlayer, 'outFrom'>, date: ISODate): boolean => p.outFrom !== undefined && date >= p.outFrom;
 
 export interface Seat {
   key: string;
@@ -114,6 +122,7 @@ export function sitPlayer(o: DayOverride | undefined, id: string): DayOverride {
 
 export type UnusedReason =
   | { kind: 'ir' }
+  | { kind: 'injured' }
   | { kind: 'no-slot'; positions: Position[] }
   | { kind: 'slots-full'; slotLabels: string[]; occupants: string[] }
   | { kind: 'benched' }
@@ -240,9 +249,11 @@ export function optimizeDay(
   const byId = new Map(roster.map((p) => [p.id, p]));
   const statusById = new Map(statuses.map((s) => [s.playerId, s]));
 
-  const playing = priorityOrder(roster.filter((p) => !p.onIr && statusById.get(p.id)!.game));
+  // Players with a game who are not on IR; the default lineup leaves out those whose injury status says out (a start the user chose still seats them).
+  const withGame = priorityOrder(roster.filter((p) => !p.onIr && statusById.get(p.id)!.game));
+  const playing = withGame.filter((p) => !isOutOn(p, date));
   // Non-IR players without a game: they fill seats nobody with a game can take (2026-11-24).
-  const idle = priorityOrder(roster.filter((p) => !p.onIr && !statusById.get(p.id)!.game));
+  const idle = priorityOrder(roster.filter((p) => !p.onIr && !isOutOn(p, date) && !statusById.get(p.id)!.game));
   const optimalUsable = assignInOrder(playing, seats).filter((s) => s !== -1).length;
 
   const manualIssues: string[] = [];
@@ -285,7 +296,7 @@ export function optimizeDay(
     for (const id of sat) if (statusById.has(id)) statusById.get(id)!.choice = 'sit';
 
     // Starts first (playing ones before ones without a game, each in priority order), then everyone else playing and not sat.
-    const startOrder = [...playing.filter((p) => started.has(p.id)), ...priorityOrder(roster.filter((p) => started.has(p.id) && !statusById.get(p.id)!.game))];
+    const startOrder = [...withGame.filter((p) => started.has(p.id)), ...priorityOrder(roster.filter((p) => started.has(p.id) && !statusById.get(p.id)!.game))];
     // Then players without a game fill the seats still empty (after every player with a game).
     const ordered = [...startOrder, ...playing.filter((p) => !started.has(p.id) && !sat.has(p.id)), ...idle.filter((p) => !started.has(p.id) && !sat.has(p.id))];
     const assignment = assignInOrder(ordered, seats);
@@ -321,6 +332,10 @@ export function optimizeDay(
       st.reason = { kind: 'ir' };
       continue;
     }
+    if (isOutOn(p, date)) {
+      st.reason = { kind: 'injured' };
+      continue;
+    }
     if (sat.has(p.id)) {
       st.reason = { kind: 'sat' };
       continue;
@@ -346,7 +361,8 @@ export function optimizeDay(
     date,
     seats: seats.map((seat, i) => ({ seat, playerId: seatPlayer[i] })),
     players: statuses,
-    scheduled: playing.length,
+    // Scheduled games: players who can be in the default lineup, plus an injured player the user chose to seat (his game then counts, as any seated game does).
+    scheduled: playing.length + withGame.filter((p) => isOutOn(p, date) && statusById.get(p.id)!.seatKey).length,
     usable,
     goalieUsable,
     optimalUsable,
@@ -416,12 +432,43 @@ export function optimizeDates(
   return out;
 }
 
+/**
+ * `optimizeDates` with the roster resolved per date (Matchup Planner 2.0): each date is optimized with the players who are rostered that day (`rosterOn`), so a drop or add dated inside the
+ * period takes effect on its date and not before. With a `rosterOn` that returns the same players for every date this is exactly `optimizeDates`.
+ */
+export function optimizeDatesOn(
+  dates: Iterable<ISODate>,
+  rosterOn: (date: ISODate) => readonly LineupPlayer[],
+  league: Pick<LeagueConfig, 'slots'>,
+  schedule: ScheduleIndex,
+  manualByDate: Record<ISODate, DayOverride> = {},
+): Map<ISODate, DayResult> {
+  const seats = expandSeats(league.slots);
+  const out = new Map<ISODate, DayResult>();
+  for (const d of dates) if (!out.has(d)) out.set(d, optimizeDay(d, rosterOn(d), seats, schedule, manualByDate[d]));
+  return out;
+}
+
+/**
+ * The older Start/Sit days (saved without an exact lineup) as exact lineups, so later star changes leave them as they are. Each date is frozen against the roster of THAT date
+ * (`rosterOn`), so a change dated inside the period is not read back from today's roster.
+ */
+export function legacyFreezes(
+  manual: Readonly<Record<ISODate, DayOverride>>,
+  rosterOn: (date: ISODate) => readonly LineupPlayer[],
+  seats: readonly Seat[],
+  schedule: ScheduleIndex,
+): [ISODate, DayOverride][] {
+  return Object.entries(manual).filter(([, o]) => !o.lineup).map(([date, o]) => [date, freezeOverride(date, rosterOn(date), seats, schedule, o)] as [ISODate, DayOverride]);
+}
+
 /** Aggregate daily results. Each date contributes once. */
 export function summarize(days: readonly DayResult[], roster: readonly LineupPlayer[], start: ISODate, end: ISODate): RangeResult {
   const totals = new Map<string, PlayerTotals>(roster.map((p) => [p.id, { playerId: p.id, scheduled: 0, usable: 0 }]));
   for (const day of days) {
     for (const st of day.players) {
       if (!st.game) continue;
+      if (st.reason?.kind === 'injured') continue; // an injured player left out of the default lineup contributes no games (current and future dates only; history is untouched)
       const t = totals.get(st.playerId);
       if (!t) continue;
       t.scheduled++;

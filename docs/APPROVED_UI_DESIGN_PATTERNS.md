@@ -1,167 +1,111 @@
 # Approved UI Design Patterns
 
-**Purpose:** Maintain a reusable, evidence-based reference for the visual and interaction patterns approved for Playoff Planner. Use this document when building new pages and during the later whole-site thematic review.
+A reference for page-by-page design reviews. Internal only: never linked from or shipped with the website.
 
-**Status:** Initial reference established. The Player Stat Corrections page is the first reference implementation, but its exact visual specifications still need to be inspected and documented from the current source code and rendered Testing experience. Do not treat unspecified details in this document as established design tokens.
+Last reviewed: 2026-12-26.
 
-## 1. Source of truth and approval rules
+**Status labels**
+- **Approved**: the owner said so explicitly. Follow it.
+- **Observed**: how the reference page is built today, measured in the browser. A fact, not a site-wide rule. Ask the owner before applying it elsewhere as a requirement.
+- **Unreviewed**: built from this reference, not yet reviewed by the owner.
 
-1. The existing **Matchup Planner Player Stat Corrections page** is the initial reference page because its styling and experience have been explicitly liked and approved.
-2. Inspect the actual implementation and, where possible, the deployed Testing page. Do not infer exact styles from memory, mockups, or this document's headings.
-3. Record concrete values and implementation references where they can be established: component names, CSS classes, design tokens, spacing, dimensions, colors, typography, breakpoints, and interaction behavior.
-4. Distinguish:
-   - **Approved:** explicitly reviewed and accepted.
-   - **Observed:** currently present in the reference implementation but not yet explicitly approved as a reusable site-wide rule.
-   - **Proposed:** suggested for review; not yet approved.
-   - **Needs review:** unknown, inconsistent, or not yet inspected.
-5. Do not silently turn an observed detail into a global requirement. Ask for review when a choice would materially affect the visual language.
-6. Preserve established behavior and accessibility, including keyboard focus, touch targets, labels, and responsive behavior.
-7. Keep this document concise enough to use, but specific enough to prevent each new page from inventing its own design.
+## Approved (owner, 2026-12-24)
 
-## 2. First reference: Player Stat Corrections
+1. **The Player Stat Corrections page is the first visual and interaction reference** for new pages of its kind.
+2. **Its Back button** is the pattern to keep. Do not replace it with a generic browser-style control or redesign it independently.
+3. The Player Stat Corrections page itself is not to be redesigned or otherwise changed as part of using it as a reference. (The owner asked for its staged editing and its own reset on 2026-12-25; Back, page, cards and tiles are as they were.)
 
-**Reference:** Matchup Planner → Player Stat Corrections (the dedicated manual stat-correction editor page).
+Nothing else below is approved as a standard.
 
-Claude: inspect this exact page before implementing the Individual Player Adjustments page. Populate the inventory below from the actual code and rendered experience. Include source file/component paths and relevant CSS/token references wherever possible.
+## Reference page: Player Stat Corrections (Observed)
 
-### 2.1 Navigation and Back button — highest priority
+- **Component:** `src/ui/MatchupProjections.tsx` (`MatchupProjections`), opened by the pencil on a skater's row in the Category Breakdown (`src/ui/MatchupResults.tsx`, its only consumer). On screen its eyebrow reads "Matchup Projections".
+- **Styles:** `src/styles.css`, the `.mpj*` rules. **Dialog:** `src/ui/ConfirmDialog.tsx` with the site's `.confirm-*` rules.
+- Measured on the deployed Testing site at 1280, 1024, 820, 390 and 360px (Chromium, emulated devices).
 
-The Back button is specifically important to preserve.
+### Back button (`.mpj-back`; the pattern itself is Approved, the figures are what it is today)
 
-Document:
-- Exact placement and alignment in the page header.
-- Label, icon (if any), icon position, and spacing.
-- Width, height, padding, border, radius, background, and typography.
-- Hover, pressed, focus-visible, and disabled states.
-- Navigation behavior, including unsaved-change handling.
-- Responsive behavior at desktop, tablet, and narrow mobile widths.
+| | |
+|---|---|
+| Content | `‹` (hidden from screen readers) and "Back" |
+| Look | Plain text: `--accent` (#0b6bcb), 14px, regular weight as rendered; no border, background or underline |
+| Size | 52 x 36px (minimum height 36px); padding 8px 10px 8px 0, so the text starts on the page's left edge |
+| Place | First thing on the page, at its left edge, on the action row; 10px above the header |
+| Behavior | Replaces the page with the one it was opened from, at the same scroll position, with focus on the control that opened it |
+| Focus | 2px `--accent` outline, offset -2px |
+| Hover, pressed | No change besides the pointer |
 
-**Requirement for new pages:** Reuse the same Back button component/pattern and behavior wherever appropriate. Do not substitute a generic browser-style back control or redesign it without explicit approval.
+The stylesheet asks for weight 600, but `.mpj button { font: inherit }` wins, so it renders as 400. Left as it is.
 
-### 2.2 Page header and action row
+### Page and header
 
-Document:
-- Header layout and alignment.
-- Title size, weight, line-height, and spacing.
-- Description/helper-text style and placement.
-- Back / secondary action / primary Save button arrangement.
-- Button hierarchy, dimensions, spacing, and responsive wrapping/stacking.
-- Sticky or scrolling behavior, if any.
+- Replaces the whole results view (not a dialog). One centered column, at most 640px wide, 10px between blocks: 640px wide on desktop and tablet, the full width less 12px a side on phones.
+- On opening it scrolls to its top, 56px clear of the sticky navigation, and focuses the heading.
+- Action row (`.mpj-bar`, since 2026-12-25, as on the page below): Back at the left; **Reset Stat Adjustments** and then Save at the right.
+- Header (`.mpj-head`): eyebrow, then the player's name, then two context lines.
 
-### 2.3 Typography and hierarchy
+| Text | Style |
+|---|---|
+| Eyebrow (`h2`) | 11.5px, 700, uppercase, letter-spacing .12em, `--accent` |
+| Name (`.mpj-player`) | 26px, 700, letter-spacing -.02em, line height 1.15 |
+| Context (`.mpj-context`) | 13px, `--muted` |
+| Card heading (`.mpj-date`) | 15px, 650 |
 
-Document the actual styles used for:
-- Page titles and section headings.
-- Descriptions and helper text.
-- Player names and team labels.
-- Field labels, dropdown values, numeric values, and supporting metadata.
-- Emphasis, muted text, and error/warning text.
+### Cards, buttons, inputs
 
-Record font family, size, weight, line-height, and color from source where possible.
+- **Card** (`.mpj-game`): `--surface`, no border, radius 14px, `--shadow`; page background `--bg`. Header at least 48px high, padding 13px 14px, or 13px 18px from 640px.
+- **Small button** (`.btn.small.mpj-reset`): 32px high with a mouse, 40px on touch; 13px, `--muted` text, `--border` outline, no fill. Disabled: 50% opacity.
+- **Primary button** (`.btn.primary`): `--accent` with white text. **Danger button** (`.btn.danger`): the confirming action of a reset.
+- **Inputs:** text controls are 16px on touch devices, so iPhones do not zoom in on focus.
+- **Dropdowns:** the page has none. The site's nearest one is `.filters-field select`: 34px high, `--border`, radius 8px, 14px.
+- **Edited value:** `--accent` text on `--accent-soft`.
 
-### 2.4 Layout and spacing
+### Confirmation dialog
 
-Document:
-- Page/container maximum width and horizontal margins.
-- Content padding and section spacing.
-- Grid/column behavior.
-- Player row height, internal alignment, and spacing.
-- Control-to-label spacing.
-- Divider and grouping conventions.
-- Narrow-screen adaptations.
+- Centered over a dimmed page: 18px bold title, 14.5px muted message, buttons at the right (at least 42 x 110px; equal widths on phones).
+- Cancel comes first and has the initial focus. Escape and a click outside also cancel. Tab stays on the buttons. Focus returns to the button that opened it.
 
-### 2.5 Controls and interaction patterns
+### Screen sizes
 
-Document the actual appearance and behavior of:
-- Primary, secondary, outline, and destructive buttons.
-- Dropdowns/select controls.
-- Inputs and editable values.
-- Confirmation dialogs and unsaved-change prompts.
-- Save success, validation, and error states.
-- Hover, pressed, selected, focus-visible, and disabled states.
+- The layout is one column at every width; only the side padding, touch heights and tiles per row change. No horizontal scrolling at any measured width.
 
-### 2.6 Surfaces and visual treatments
+## Validation (2026-12-25, Unreviewed)
 
-Document:
-- Page and panel backgrounds.
-- Borders, separators, and corner radii.
-- Selected/active treatments.
-- Muted and emphasized colors.
-- Error, warning, and destructive-action treatments.
-- Shadows or elevation, if present.
+The owner specified the behavior and a muted, softened red (`PROJECT_SOURCE_OF_TRUTH.md`, "Staged editing"); these figures await review. Used on Player Stat Corrections only.
 
-Use existing project tokens or variables rather than introducing new colors or arbitrary values.
+- **Colors** (`--fix*` on `.mpj`): text #8f3f3a, outline #cb8f8a, fill #fdf5f4. Not the site's alert color (`--bad`).
+- **Field to correct** (`.mpj-tile.invalid`): that outline (1.5px) and fill, with a 14px "!" circle at its top right, so it is not color alone. Size and type do not change.
+- **List of problems** (`.mpj-errors`): directly under the header, only while there are any; one line each, "**Statistic**, game: message", 13px, same colors. No message beside a field.
 
-### 2.7 Responsive behavior
+## Pages built from this reference (Unreviewed)
 
-Inspect and document the reference page at representative desktop, tablet, and mobile widths. Record:
-- Breakpoints and the source of those breakpoints.
-- Header/action-row changes.
-- Control sizing and wrapping.
-- Player-row layout changes.
-- Touch-target dimensions where measurable.
-- Any horizontal scrolling and how it is handled.
+### Individual Player Production Rates (2026-12-24, renamed 2026-12-25)
 
-Do not claim physical-device verification if only browser emulation was used. Clearly distinguish automated/emulated checks from actual device review.
+`src/ui/PlayerAdjustments.tsx`, `.ipa*` in `src/styles.css`. The page's content and behavior follow the owner's specification (`PROJECT_SOURCE_OF_TRUTH.md`, "Player timeframes"); its look awaits review.
 
-## 3. Reuse rules for new pages
+- **Reused as they are:** page width and spacing, Back, the small reset button, name and context text styles, cards, the confirmation dialog.
+- **Requested by the owner after the first review (2026-12-24, PP-010 to PP-014); this way of doing it awaits review:**
+  - **Secondary buttons that need noticing** (`.btn.mp-soft`: Set Player Production Rates and the two resets on the results page, Reset Stat Adjustments on Player Stat Corrections): 1.5px outline and 7% tint of `--accent`, normal text color. Clearly a control, clearly not the primary one.
+  - **Row text:** names 15px, dropdown text 13.5px (they were 14px, and 14px or 16px on touch).
+  - **Dropdown** (`src/ui/PlayerRateControl.tsx`): 142 x 32px, 40px high on touch. The day count or dates sit inside it, so a row is always one line: 41px high, 49px on touch. With a mouse, Custom Range is 297px wide and shows both date boxes. On touch and phone widths it keeps 142px and shows short dates; tapping one opens the calendar.
+  - **Team switch** (`.segmented.ipa-teams`): two equal halves with the teams' names. A long name wraps; it is never cut.
+- **Also new, Unreviewed:**
+  - One action row: Back at the left; Save (small, primary) at the right.
+  - A player with his own timeframe has an `--accent` outline and text on his dropdown; one on Matchup Default is muted.
+  - An unusable range turns the dropdown red, with the reason in a small note over the next row while the dropdown is in use.
+  - Three buttons in the unsaved-changes dialog: Cancel, Discard, Save.
+- **The button that opens it** (`.mp-adjust`, under the matchup's timeframe selector): exactly as wide as the selector.
 
-When implementing a new dedicated page:
-1. Reuse the reference page's established components and patterns wherever the interaction is equivalent.
-2. Keep navigation, especially Back, consistent.
-3. Reuse typography, spacing, control styling, borders, surfaces, and responsive conventions.
-4. Adapt only what the new page's content or interaction genuinely requires.
-5. Do not copy unrelated page-specific structures merely for visual similarity.
-6. Do not create new design tokens or one-off styling when an approved pattern already exists.
-7. If a required pattern is missing or the reference has conflicting implementations, stop and report the choice rather than guessing.
+### The matchup's two resets (2026-12-26)
 
-## 4. Current application: Individual Player Adjustments
+The owner specified the place, order, labels and that they stay side by side (`PROJECT_SOURCE_OF_TRUTH.md`, "The matchup's two resets"); the look awaits review.
 
-The Individual Player Adjustments experience is a **new, dedicated page**, not a section embedded in the existing Matchup Planner page. It should follow the Player Stat Corrections page's approved visual and interaction patterns.
+- `.mp-resets`, directly above Projected Production Rate: two secondary buttons (`.btn.mp-soft`), 13px, 8px apart, 32px high with a mouse and 40px on touch.
+- Up to 480px wide: two equal halves, 44px high, each label on two lines at the same 13px.
 
-Before implementation:
-- Complete the reference-page inspection in Section 2.
-- Reuse the actual Back button pattern, page header, action row, typography, spacing, controls, and responsive conventions.
-- Record any necessary adaptation and explain why it is needed.
-- Do not use this design-reference task as permission to redesign the Player Stat Corrections page.
+### Saved Scenarios sort (2026-12-26)
 
-After implementation, record any new patterns that have been explicitly reviewed and approved. Do not mark them approved merely because they were implemented.
+The owner specified the type sizes, the compact width and a subtle treatment built from existing patterns; the look awaits review. Not a site-wide rule for dropdown widths: that is open for the thematic review.
 
-## 5. Whole-site thematic review
-
-Use this document as the shared reference during the planned page-by-page thematic review.
-
-For each page:
-1. Inspect desktop, tablet, and mobile layouts.
-2. Compare equivalent elements against the approved reference patterns.
-3. Identify inconsistencies and distinguish defects from intentional page-specific differences.
-4. Recommend focused changes; do not automatically homogenize different workflows.
-5. Present material design choices for review before implementation.
-6. Implement approved changes in small, isolated batches.
-7. Verify the actual Testing deployment and responsive behavior.
-8. Update this document only when a pattern is explicitly approved or when a verified implementation detail needs to be recorded.
-
-### Page review record template
-
-For each reviewed page, record:
-- **Page / workflow:**
-- **Review status:** Not reviewed / In review / Approved / Changes required
-- **Reference patterns reused:**
-- **Intentional differences and reasons:**
-- **Inconsistencies identified:**
-- **Approved changes:**
-- **Desktop verification:**
-- **Tablet verification:**
-- **Mobile verification:**
-- **Testing deployment evidence:**
-- **Open questions:**
-
-## 6. Change log
-
-| Date | Change | Status |
-|---|---|---|
-| 2026-12-24 | Established this reference document. Player Stat Corrections designated as the first source page; detailed inspection and specification capture pending. | Initial baseline |
-
----
-
-**Important:** This document is a living design reference, not a blanket instruction to make every page identical. Consistency should make Playoff Planner feel coherent and intuitive while preserving the distinct needs of each workflow. User approval determines which observed or proposed patterns become shared standards.
+- `.mp-sc-sort`: "Sort by" (14px) and the dropdown in one strip, only as wide as they need, with the surface, border and 8px radius of the Saved Scenarios bar above it (`--surface-2`, `--border`).
+- The dropdown is the one from Individual Player Production Rates (`.ipa-rate`): 13.5px text, 32px high, 40px on touch; 124px wide, which holds the longest option.
