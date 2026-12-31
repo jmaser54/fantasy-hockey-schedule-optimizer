@@ -133,6 +133,8 @@ main { max-width: 1200px; margin: 0 auto; padding: 16px; }
 .custom-periods { display: grid; gap: 6px; }
 .custom-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .custom-row > input { width: 160px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+/* The Period name and both date inputs share one box: native date controls are taller than text inputs (32.3px vs 30.3px), so the height and line-height are fixed for all three (2026-12-10). */
+.custom-row input { box-sizing: border-box; height: 32px; line-height: 20px; }
 .custom-periods .row-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .segmented { display: inline-flex; background: var(--surface-2); border-radius: 9px; padding: 3px; gap: 2px; flex-wrap: wrap; }
 .segmented button {
@@ -177,18 +179,18 @@ th.sortable:last-child[aria-sort]::after { content: none; }
 th.sortable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* Sort stability (StickyHeadTable freezeKey): fixed layout at the frozen widths; on phones the numeric columns' padding is shared out equally (--frz-pad). */
 table.frz-pad :is(th, td).n:not(.rk) { padding-left: var(--frz-pad); padding-right: var(--frz-pad); }
-.sh-cap { position: absolute; left: -10000px; top: 0; width: auto; visibility: hidden; pointer-events: none; }
+/* Fixed, not absolute: only its widths are read, and an absolute copy taller than the table made the page scroll on into blank space (2026-12-30). */
+.sh-cap { position: fixed; left: -10000px; top: 0; width: auto; visibility: hidden; pointer-events: none; }
 th.active { color: var(--accent); }
 /* NHL Team Schedules (2026-11-25): the sorted column keeps the plain header colour; its arrow shows the sort. */
 table.team-table th.sortable.active { color: var(--muted); }
 table.team-table th.sortable.active:hover { color: var(--text); }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+td.n.ctr, th.n.ctr { text-align: center; } /* Schedules (2026-12-22): the Round and Light-Night columns' values sit centered under their centered headers */
 td.n.rk-c, th.n.rk-c { text-align: center; } /* POS RK (2026-12-02): centered in its column */
 tr:last-child td { border-bottom: 0; }
 tbody tr:hover td { background: color-mix(in srgb, var(--surface-2) 60%, transparent); }
 /* My Roster (2026-12-03): rows carry no hover / tap highlight (it stuck after a tap and meant nothing); IR, starred and status marks are separate and unchanged. */
-.roster-table tbody tr:hover td { background: none; }
-.roster-table { -webkit-tap-highlight-color: transparent; }
 /* Selected window column: emphasized text; tables keep a plain background (no shading). */
 .col-selected { font-weight: 700; color: var(--text); }
 th.col-selected { box-shadow: inset 0 -2px 0 var(--accent); }
@@ -241,7 +243,6 @@ table.team-table tbody tr:hover td.rk, table.team-table tbody tr:hover td.sticky
 .strip.has-pinned .bar-col:not(.active) .bar { opacity: 0.45; }
 .mine-btn { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); background: var(--surface); border-radius: 999px; padding: 1px 9px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .mine-btn:hover, .mine-btn[aria-expanded='true'] { border-color: var(--accent); color: var(--accent); }
-.summary-col { color: var(--muted); border-left: 1px dashed var(--border); }
 .team-players { font-size: 13px; }
 .sgrid { border-collapse: separate; border-spacing: 0; font-size: 11px; }
 .sgrid th, .sgrid td { padding: 0; text-align: center; border-bottom: 1px solid var(--border); white-space: nowrap; }
@@ -424,9 +425,14 @@ tbody.sg-group + tbody.sg-group .sg-group-row > * { border-top: 6px solid var(--
 .sg-name-in { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .sg-name-in .star { flex: none; width: 26px; height: 36px; }
 .sg-player { display: flex; flex-direction: column; min-width: 0; }
-.sg-pname { white-space: normal; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.15; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.sg-meta { display: flex; flex-wrap: wrap; gap: 2px; margin-top: 1px; }
-.sg-meta .pos, .sg-meta .badge { font-size: 10px; line-height: 13px; padding: 0 4px; }
+.sg-pname { white-space: normal; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; line-height: 1.15; }
+/* Every name is exactly two lines (first name, then last name); a very long last name may wrap rather than be clipped. */
+.sg-pname .name-link { display: block; text-align: left; }
+.sg-first, .sg-last { display: block; }
+.sg-last:empty::before { content: '\00a0'; }
+.sg-meta { display: block; white-space: normal; margin-top: 1px; font-size: 11px; line-height: 14px; color: var(--muted); }
+.sg-meta .sg-pos { white-space: nowrap; }
+.sg-meta .inj-badge { margin-left: 0; } /* the space before it is the gap; on a narrow name column the badge drops under the positions instead of spilling out of the column */
 .sg-ir .sg-pname { color: var(--muted); }
 .sg-td { padding: 2px; text-align: center; height: 42px; }
 .sg-cell { display: inline-flex; align-items: center; justify-content: center; width: 100%; min-height: 34px; padding: 0 1px; border-radius: 7px; font: inherit; font-size: 11px; font-weight: 700; letter-spacing: -0.02em; cursor: pointer; }
@@ -474,6 +480,30 @@ tbody.sg-group + tbody.sg-group .sg-group-row > * { border-top: 6px solid var(--
 .option-btn.gain { border-color: color-mix(in srgb, var(--good) 45%, var(--border)); }
 .option-btn.lose { color: var(--bad); }
 .sheet-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+/* Matchup Planner's move list (2026-12-22): position, who holds it, that player's game. The tinted chip is where the player is now. */
+.lu-dests { display: flex; flex-direction: column; }
+.lu-dest { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 4px 6px; border: 0; border-bottom: 1px solid var(--border); background: none; color: inherit; font: inherit; text-align: left; }
+.lu-dest:last-child { border-bottom: 0; }
+button.lu-dest { cursor: pointer; }
+button.lu-dest:hover { background: var(--surface-2); }
+button.lu-dest .lu-empty { font-style: normal; }
+.lu-dest-now { background: var(--accent-soft); }
+.lu-dest-now .lu-pos { background: var(--accent); color: var(--surface); }
+/* Matchup Planner position controls (owner direction 2026-12-23): compact, slightly raised buttons. Looks only: the row is still the button, and the name inside it opens the Player Card. Games Optimizer keeps
+   its flat chips. A slot nobody on the roster can fill is not a control, so it is a flat gray chip. The column takes 2px from the gap, so names keep their width on phones. */
+.mp { --pos-edge: color-mix(in srgb, var(--muted) 78%, var(--surface)); }
+.mp .lu-main { grid-template-columns: 44px minmax(0, 1fr) auto; column-gap: 6px; }
+.mp .lu-row.lu-noone { grid-template-columns: 44px minmax(0, 1fr); column-gap: 6px; }
+.mp div.lu-noone .lu-pos { min-width: 44px; background: var(--surface-2); color: var(--muted); }
+.mp :is(.lu-main, .lu-fill, .lu-dest) .lu-pos {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px; width: 44px; min-height: 26px; padding: 0 2px; line-height: 1;
+  border: 1px solid var(--pos-edge); background: var(--surface-2); color: var(--text); font-weight: 700; box-shadow: 0 1px 2px rgb(15 23 42 / 18%);
+}
+.mp :is(.lu-main, .lu-fill) .lu-pos::after { content: ''; flex: none; width: 4px; height: 4px; margin-top: -2px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+@media (hover: hover) { .mp :is(.lu-main, .lu-fill, button.lu-dest):hover .lu-pos { border-color: var(--muted); } }
+.mp :is(.lu-main:not(:has(.name-link:active)), .lu-fill, button.lu-dest):active .lu-pos { border-color: var(--text); background: color-mix(in srgb, var(--muted) 28%, var(--surface)); box-shadow: inset 0 1px 2px rgb(15 23 42 / 25%); transform: translateY(1px); }
+/* Where the player is now: a stronger border and a light tint, not raised (it is not a choice). */
+.mp .lu-dest-now .lu-pos { border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--surface)); box-shadow: none; }
 .sheet-day { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .trade-list, .change-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
 .trade-list .gain, .gain-text { color: var(--good); }
@@ -576,8 +606,6 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 /* My Roster table, desktop (owner request 2026-12-03): Status sits right after Eligible; the Eligible column is only as wide as its buttons so the gap before Games next week is
    not left over, and the Games next week numbers (and their heading) are centered. Phones place these cells by grid area (below), so none of this applies there. */
 @media (min-width: 601px) {
-  .roster-table .r-elig-h, .roster-table td.r-elig { width: 1%; white-space: nowrap; }
-  .roster-table .r-games-h, .roster-table td.r-games { text-align: center; }
 }
 .pos-toggles button { border: 1px solid var(--border); background: var(--surface); border-radius: 4px; font-size: 11px; font-weight: 700; padding: 1px 5px; color: var(--muted); }
 .pos-toggles button[aria-pressed='true'] { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -585,8 +613,7 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
    per page. The roster table is sized by its content, so its five buttons (24px + 2px gaps = 128px) keep the group exactly as wide as before (128.2px) and grow in height and
    type only, so no column moves; Daily Lineup Slots has spare room and gets wider buttons. Phones and touch screens keep their own sizes below. */
 @media (min-width: 601px) and (pointer: fine) {
-  .roster-table .pos-toggles button, .slot-row .pos-toggles button { box-sizing: border-box; height: 26px; padding: 0; }
-  .roster-table .pos-toggles button { width: 24px; font-size: 12px; }
+  .slot-row .pos-toggles button { box-sizing: border-box; height: 26px; padding: 0; }
   .slot-row .pos-toggles button { width: 32px; font-size: 13px; }
 }
 /* Trades */
@@ -628,6 +655,8 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 .tl-cta-text { font-size: 14px; }
 .tl-simulate { font-size: 16px; font-weight: 700; padding: 10px 22px; min-height: 44px; margin-left: auto; }
 @media (max-width: 480px) { .tl-simulate { width: 100%; } }
+/* Matchup Planner (2026-12-22): on phones the stage bar (Set Lineups) scrolls with the page instead of sticking over it. Stuck at the bottom it covered the Add New Opponent / Select Existing Opponent buttons on short or narrow screens (a tap landed on Set Lineups). Trade Lab keeps its sticky bar. */
+@media (max-width: 560px) { .mp .tl-cta { position: static; box-shadow: none; } }
 .trade-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px; align-items: stretch; }
 .ts-side { border-radius: 8px; padding: 6px 12px; display: grid; gap: 2px; align-content: start; min-width: 0; }
 .ts-out { background: var(--bad-soft); }
@@ -636,32 +665,39 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 .ts-out .ts-label { color: var(--bad); }
 .ts-in .ts-label { color: var(--good); }
 .ts-player { overflow-wrap: anywhere; }
+/* The pencil (PP-003) lies over a reserved strip at the right of the row, like the Matchup Planner's (.mp-tools), so it never moves the text. */
+.ts-player:has(.mp-tools) { position: relative; padding-right: 26px; }
+.ts-player .mp-tools { right: -12px; }
+@media (hover: none), (max-width: 480px) { .ts-side:has(.mp-tools) { gap: 0; } .ts-side:has(.mp-tools) .ts-player { padding: 9px 0; } .ts-side .ts-player:has(.mp-tools) { padding-right: 38px; } .ts-player .mp-open::after { right: 0; } }
+/* A page of player adjustments replaces the results, the period selector included: its unsaved changes are for the games it lists. */
+.periodbar:has(+ .tl-adjusting) { display: none; }
 .ts-arrow { align-self: center; font-size: 20px; color: var(--muted); }
 @media (max-width: 560px) { .trade-summary { grid-template-columns: 1fr; gap: 2px; } .ts-arrow { justify-self: center; transform: rotate(90deg); line-height: 1; font-size: 18px; } }
 /* Projected Production, the category comparison (2026-12-08): a heading, then a neutral table (the record centred across the two player groups in the first column, then the names and one
    column per category) with the impact row beneath it on the card's own background. One table, so columns always align and everything scrolls together; the record and names stay in view. */
 .tcs-section { display: grid; gap: 6px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--border); }
 .tcs-section h3 { margin: 0; font-size: 15px; }
-.tcs { max-width: 100%; }
+.tcs { max-width: 100%; position: relative; } /* the containing block of the cells' screen-reader-only spans, so the scroll area clips them instead of widening the page */
 .tcs-stale { min-width: 0; max-width: 100%; } /* while dimmed it must not widen the results column (a plain div would take the table's full width) */
 .tcs-table { width: auto; min-width: 100%; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
 .tcs-table th, .tcs-table td { padding: 5px 8px; border-bottom: 0; background: transparent; text-align: right; }
 .tcs-table tr.tcs-head th { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); }
 .tcs-table tbody th, .tcs-table tbody td { background: var(--bg); }
-.tcs-table tbody tr[data-side="out"] > * { border-bottom: 1px solid var(--surface); }
+.tcs-table tbody tr[data-pos="first"] > * { border-bottom: 1px solid var(--surface); }
 .tcs-table .tcs-names { position: sticky; z-index: 1; text-align: left; }
 .tcs-table .tcs-recc { width: 84px; min-width: 84px; max-width: 84px; text-align: center; vertical-align: middle; padding-left: 6px; padding-right: 6px; }
 .tcs-table .tcs-names { left: 0; white-space: normal; min-width: 116px; max-width: 150px; }
 .tcs-table tfoot .tcs-recc, .tcs-table tfoot .tcs-names { background: var(--surface); }
 .tcs-table tbody th.tcs-names { font-size: 13px; font-weight: 600; color: var(--text); vertical-align: middle; }
+.tcs-side { display: block; font-size: 11px; font-weight: 500; text-transform: uppercase; letter-spacing: .03em; }
 .tcs-name { display: block; overflow-wrap: anywhere; line-height: 1.25; }
 .tcs-rec { display: block; font-size: 24px; font-weight: 800; line-height: 1; letter-spacing: -0.01em; white-space: nowrap; color: var(--text); }
 .tcs-rec.good { color: var(--good); }
 .tcs-rec.bad { color: #be123c; } /* the planner's crimson (as in the lineup's avoidable-benching marks) */
 .tcs-table tr.tcs-head th.tcs-names { border-top-left-radius: 8px; }
-.tcs-table tbody tr[data-side="in"] th.tcs-names { border-bottom-left-radius: 8px; }
+.tcs-table tbody tr[data-pos="last"] th.tcs-names { border-bottom-left-radius: 8px; }
 .tcs-table tr.tcs-head th.tcs-last { border-top-right-radius: 8px; }
-.tcs-table tbody tr[data-side="in"] td.tcs-last { border-bottom-right-radius: 8px; }
+.tcs-table tbody tr[data-pos="last"] td.tcs-last { border-bottom-right-radius: 8px; }
 .tcs-table tbody td.tcs-recc { background: transparent; } /* the record sits outside the shaded surface, in its own column */
 .tcs-table tbody td.tcs-num { font-size: 14px; }
 .tcs-table tbody td.tcs-recc { vertical-align: middle; }
@@ -676,21 +712,21 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
   .tcs-table tbody, .tcs-table tfoot, .tcs-table tr { display: contents; }
   .tcs-table th, .tcs-table td { text-align: center; min-width: 0; max-width: none; width: auto; position: static; border-radius: 0; }
   .tcs-table .tcs-names, .tcs-table .tcs-recc { min-width: 0; max-width: none; width: auto; position: static; }
-  .tcs-table tr.tcs-head th.tcs-last, .tcs-table tbody tr[data-side="in"] td.tcs-last, .tcs-table tbody tr[data-side="in"] th.tcs-names, .tcs-table tr.tcs-head th.tcs-names { border-radius: 0; }
+  .tcs-table tr.tcs-head th.tcs-last, .tcs-table tbody tr[data-pos="last"] td.tcs-last, .tcs-table tbody tr[data-pos="last"] th.tcs-names, .tcs-table tr.tcs-head th.tcs-names { border-radius: 0; }
   .tcs-table tr.tcs-head th.tcs-names { grid-column: 1; grid-row: 1; border-top-left-radius: 8px; }
-  .tcs-table tr[data-side="out"] th.tcs-names { grid-column: 2; grid-row: 1; }
-  .tcs-table tr[data-side="in"] th.tcs-names { grid-column: 3; grid-row: 1; border-top-right-radius: 8px; }
+  .tcs-table tr[data-pos="first"] th.tcs-names { grid-column: 2; grid-row: 1; }
+  .tcs-table tr[data-pos="last"] th.tcs-names { grid-column: 3; grid-row: 1; border-top-right-radius: 8px; }
   .tcs-table tbody th.tcs-names { text-align: center; vertical-align: middle; border-bottom: 1px solid var(--surface); }
   .tcs-table tr.tcs-head th.tcs-num { grid-column: 1; grid-row: calc(var(--i) + 2); text-align: left; display: flex; align-items: center; justify-content: flex-start; } /* label centred on its row's values */
-  .tcs-table tr[data-side="out"] td.tcs-num { grid-column: 2; grid-row: calc(var(--i) + 2); display: flex; align-items: center; justify-content: center; }
-  .tcs-table tr[data-side="in"] td.tcs-num { grid-column: 3; grid-row: calc(var(--i) + 2); display: flex; align-items: center; justify-content: center; }
+  .tcs-table tr[data-pos="first"] td.tcs-num { grid-column: 2; grid-row: calc(var(--i) + 2); display: flex; align-items: center; justify-content: center; }
+  .tcs-table tr[data-pos="last"] td.tcs-num { grid-column: 3; grid-row: calc(var(--i) + 2); display: flex; align-items: center; justify-content: center; }
   .tcs-table tfoot td.tcs-num { grid-column: 4; grid-row: calc(var(--i) + 2); display: flex; align-items: center; justify-content: center; }
   .tcs-table tr.tcs-head th.tcs-num, .tcs-table tbody td.tcs-num { border-bottom: 1px solid var(--surface); }
   .tcs-table tr.tcs-head th.tcs-last { border-bottom-left-radius: 8px; border-bottom-color: transparent; }
-  .tcs-table tbody tr[data-side="out"] td.tcs-last, .tcs-table tbody tr[data-side="in"] td.tcs-last { border-bottom-color: transparent; }
-  .tcs-table tbody tr[data-side="in"] td.tcs-last { border-bottom-right-radius: 8px; }
-  .tcs-table tbody tr[data-side="out"] > * { border-bottom: 1px solid var(--surface); }
-  .tcs-table tbody tr[data-side="in"] td.tcs-num, .tcs-table tbody tr[data-side="in"] th.tcs-names { border-left: 1px solid var(--surface); }
+  .tcs-table tbody tr[data-pos="first"] td.tcs-last, .tcs-table tbody tr[data-pos="last"] td.tcs-last { border-bottom-color: transparent; }
+  .tcs-table tbody tr[data-pos="last"] td.tcs-last { border-bottom-right-radius: 8px; }
+  .tcs-table tbody tr[data-pos="first"] > * { border-bottom: 1px solid var(--surface); }
+  .tcs-table tbody tr[data-pos="last"] td.tcs-num, .tcs-table tbody tr[data-pos="last"] th.tcs-names { border-left: 1px solid var(--surface); }
   .tcs-table tbody td.tcs-recc { grid-column: 4; grid-row: 1; background: transparent; padding: 0 4px; display: flex; align-items: center; justify-content: center; } /* grid items ignore vertical-align */
   .tcs-table tbody th.tcs-names { display: flex; flex-direction: column; justify-content: center; align-items: center; }
   .tcs-table tfoot td.tcs-names, .tcs-table tfoot td.tcs-recc { display: none; }
@@ -709,28 +745,38 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 .trade-lineup-table td.n, .trade-lineup-table th.n { text-align: right; }
 @media (max-width: 400px) { table.team-table th, table.team-table td { padding-left: 6px; padding-right: 6px; } } /* the Schedules table keeps its columns, with whole-word headings, on a 360px phone (CI fonts are wider than local ones) */
 @media (max-width: 400px) { .trade-lineup-table th, .trade-lineup-table td { padding-left: 6px; padding-right: 6px; } }
-.impact-basis { margin-top: -4px; }
-/* Toggle on the left, the Custom day count to its right on the same row ("Last" above the input, "Days" beside it). The row reserves the stacked control's height, so choosing Custom never moves the page. */
-.impact-controls { display: flex; align-items: flex-end; gap: 8px; min-height: 50px; }
-/* The toggle never wraps or resizes: nowrap labels, and each button is as wide as its bold (selected) label so picking a basis does not change its width; the day-count control is the part that gives way. */
+.tl-production { gap: 4px; } /* the heading, its basis line and the results share one rhythm (no negative margins) */
+/* Production basis controls (2026-12-10). Desktop: the four segments and their inputs on one row. Phone (max 600px): a 2 x 2 grid of segments with the inputs on a row of their own below.
+   Nothing is reserved above the segments; the inputs' slot below / beside keeps its height whichever basis is chosen, so switching bases never moves the page. */
+.impact-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+/* The toggle never wraps or resizes its labels: nowrap, and each button is as wide as its bold (selected) label so picking a basis does not change its width. */
 .impact-window { flex: none; display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
-.impact-window button { display: inline-flex; flex-direction: column; align-items: center; white-space: nowrap; border: 0; background: transparent; color: inherit; font: inherit; font-size: 13px; padding: 4px 11px; cursor: pointer; min-height: 32px; justify-content: center; }
+.impact-window button { display: inline-flex; flex-direction: column; align-items: center; white-space: nowrap; border: 0; background: transparent; color: inherit; font: inherit; font-size: 13px; padding: 2px 8px; cursor: pointer; min-height: 28px; justify-content: center; }
 .impact-window button::after { content: attr(data-label); font-weight: 600; height: 0; overflow: hidden; visibility: hidden; }
 .impact-window button + button { border-left: 1px solid var(--border); }
 .impact-window button.on { background: var(--accent); color: #fff; font-weight: 600; }
-.impact-custom { flex: 0 1 auto; min-width: 0; display: grid; grid-template-columns: minmax(34px, 3.2em) auto; grid-template-rows: auto auto; column-gap: 5px; align-items: center; color: var(--muted); white-space: nowrap; }
-.impact-custom-last { grid-column: 1; grid-row: 1; text-align: center; line-height: 1.1; }
-.impact-custom input { grid-column: 1; grid-row: 2; width: 100%; min-width: 0; box-sizing: border-box; min-height: 32px; padding: 2px 4px; text-align: center; font: inherit; font-size: 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
-.impact-custom input[aria-invalid='true'] { border-color: var(--bad); }
-.impact-custom-days { grid-column: 2; grid-row: 2; }
-/* Desktop: the Custom day count has its own reserved slot to the right of the toggle (empty until Custom is chosen), so the toggle never moves; on a phone the slot takes no room (it wraps with the toggle). */
-.impact-custom-slot { display: contents; }
-@media (min-width: 601px) { .impact-custom-slot { display: block; flex: none; width: 76px; align-self: flex-end; } }
-@media (max-width: 400px) {
-  .impact-controls { gap: 6px; }
-  .impact-window button { padding: 4px 6px; font-size: 12px; }
-  .impact-basis { min-height: 54px; } /* Custom's longer basis line wraps to a third line on a phone: reserve it so switching bases never moves the page */
-  .impact-custom { column-gap: 4px; }
+/* The day count / the date range: always the height of one row of inputs (34px), width reserved for the longer of the two on desktop. */
+.impact-slot { flex: none; min-height: 34px; display: flex; align-items: center; color: var(--muted); }
+.impact-days { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.impact-days input, .impact-range input { box-sizing: border-box; height: 32px; padding: 2px 6px; font: inherit; font-size: 14px; line-height: 20px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+.impact-days input { width: 52px; text-align: center; padding: 2px 4px; }
+.impact-range { display: inline-flex; align-items: center; gap: 10px; }
+.impact-range label { display: inline-flex; align-items: center; gap: 6px; }
+.impact-range input { width: 142px; }
+.impact-days input[aria-invalid='true'], .impact-range input[aria-invalid='true'] { border-color: var(--bad); }
+@media (min-width: 601px) { .impact-slot { width: 330px; } }
+@media (max-width: 600px) {
+  .impact-controls { display: grid; gap: 6px; width: 100%; }
+  .impact-window { display: grid; grid-template-columns: 1fr 1fr; width: 100%; box-sizing: border-box; }
+  .impact-window button { min-height: 32px; font-size: 13px; padding: 2px 6px; }
+  .impact-window button:nth-child(n + 3) { border-top: 1px solid var(--border); }
+  .impact-window button:nth-child(even) { border-left: 1px solid var(--border); }
+  .impact-window button:nth-child(odd) { border-left: 0; }
+  .impact-slot { width: 100%; min-height: 46px; }
+  .impact-slot:empty { display: none; min-height: 0; } /* nothing to show (Season, Last season): no blank row under the toggle; the toggle itself never moves */
+  .impact-range { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; gap: 8px; }
+  .impact-range label { display: grid; gap: 1px; min-width: 0; line-height: 1.1; }
+  .impact-range input { width: 100%; min-width: 0; }
 }
 .pp-body { display: grid; gap: 6px; }
 .pp-stale { opacity: 0.5; pointer-events: none; }
@@ -752,9 +798,13 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 .pp-line { display: flex; justify-content: space-between; gap: 8px; min-width: 0; }
 .pp-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pp-calc { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* Trade Lab comparison bubbles (2026-12-30): the side total large at the top, left-aligned; each player's name with his calculation underneath. Scoped so Matchup Planner bubbles keep their layout. */
+.tl-bubble .pp-total { justify-content: flex-start; }
+.tl-bubble .pp-total b { font-size: 22px; }
+.tl-bubble .pp-line { flex-direction: column; justify-content: flex-start; gap: 0; }
 @media (max-width: 480px) { .pp-line { flex-direction: column; gap: 0; } .pp-side { padding: 6px 8px; } .pp-net { font-size: 20px; } .lu-stat b { font-size: 20px; } }
 .pp-note { margin-top: 2px; }
-.impact-even { color: var(--muted); font-weight: 600; }
+.impact-even { color: var(--text); font-weight: 600; } /* an exact tie: neutral black, no sign, no advantage colour */
 
 /* Modal */
 .backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / 40%); z-index: 50; display: flex; justify-content: center; align-items: flex-start; padding: 40px 12px; overflow-y: auto; }
@@ -765,7 +815,7 @@ textarea { min-height: 140px; resize: vertical; font-family: inherit; }
 .confirm-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 50%; background: var(--bad-soft); color: var(--bad); }
 .confirm-text { min-width: 0; }
 .confirm-title { margin: 2px 0 6px; padding: 0; font-size: 18px; font-weight: 700; line-height: 1.25; letter-spacing: -0.01em; }
-.confirm-msg { margin: 0; font-size: 14.5px; line-height: 1.5; color: var(--muted); }
+.confirm-msg { margin: 0; white-space: pre-line; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.5; color: var(--muted); }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }
 .confirm-actions .btn { min-height: 42px; min-width: 110px; padding: 0 18px; border-radius: 10px; font-size: 14.5px; font-weight: 600; }
 @media (max-width: 480px) { .confirm-modal { padding: 20px 18px 18px; } .confirm-body { gap: 12px; } .confirm-icon { width: 40px; height: 40px; } .confirm-actions .btn { flex: 1 1 0; min-width: 0; } }
@@ -806,7 +856,8 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
   .team-cell .muted { display: none; }
   table.team-table th.sortable .hw { display: inline-block; max-width: min-content; white-space: normal; } /* Light-Night Games and the round headings: two lines on phones in every period (2026-12-07); breaks only at spaces */
   table.team-table th.sortable .hw-w { white-space: nowrap; }
-  table.team-table thead th, table.team-table thead th.sticky { text-align: center; } /* Schedules column headings centered on phones so a two-line heading is balanced (2026-12-07); the data cells keep their alignment */
+  table.team-table thead th, table.team-table thead th.sticky { text-align: center; } /* Schedules column headings centered on phones so a two-line heading is balanced (2026-12-07); the team cell stays left (2026-12-22: the count cells are centered, see below) */
+  table.team-table tbody td.n:not(.rk) { text-align: center; } /* ...and (2026-12-22) the count cells sit centered under those centered headings, which also keeps the Games / Total and Your Players values from drifting to the right of them */
   table.team-table.next-week th.sortable { white-space: normal; } /* Next Week's team schedule headers wrap so the table fits a phone (also in the persistent header copy) */
   .lgrid .sticky { min-width: 128px; max-width: 150px; white-space: normal; }
   th, td { padding: 6px 8px; }
@@ -836,31 +887,14 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
   .review-row { grid-template-columns: 22px minmax(0, 1fr); }
   .review-row .opts { grid-column: 2 / -1; }
 
-  .roster-table thead { display: none; }
   /* Phones (2026-12-01): one header row, Add Players and Clear Roster at the left and View Lineup at the right. The "Roster" title is kept for screen readers but not drawn:
      the tab right above already reads "My Roster 17". A player row is also a little tighter (6px above and below, 3px between its lines). */
   .roster-head { padding: 8px 12px; gap: 6px; flex-wrap: nowrap; }
   .roster-head h2 { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  /* With no action to show (an empty roster, tools open: first-run My Team, the Matchup opponent roster) the header would be an empty bordered strip; fold it away (title still read). */
+  .roster-head:not(:has(.roster-actions, .roster-lineup-btn)) { padding: 0; border-bottom: 0; }
   .roster-head .roster-actions { margin-left: 0; gap: 6px; flex-wrap: nowrap; }
   .roster-head .roster-actions .btn, .roster-head .clear-roster-btn, .roster-head .roster-lineup-btn { padding-left: 10px; padding-right: 10px; font-size: 13px; white-space: nowrap; }
-  .roster-table tbody tr:not(.missing) {
-    display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; grid-template-areas: 'name team games games' 'elig elig status remove' 'rater rater rater rater';
-    align-items: center; gap: 3px 8px; padding: 6px 4px 6px 10px; border-bottom: 1px solid var(--border);
-  }
-  .roster-table tbody tr:not(.missing) td { border: 0; padding: 0; }
-  .roster-table .r-name { grid-area: name; white-space: normal; font-weight: 600; }
-  .roster-table .r-team { grid-area: team; justify-self: end; color: var(--muted); }
-  .roster-table .r-games { grid-area: games; justify-self: end; }
-  .roster-table .r-games::after { content: ' games next week'; color: var(--muted); font-weight: 400; }
-  .roster-table .r-elig { grid-area: elig; white-space: normal; }
-  .roster-table .r-status { grid-area: status; justify-self: end; }
-  .roster-table .r-remove { grid-area: remove; }
-  /* Player Rater (2026-11-29): one compact line per player instead of five columns. */
-  .roster-table .r-pr { display: none; }
-  .roster-table .r-rater { grid-area: rater; display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 11px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
-  .roster-table .r-rater > span { white-space: nowrap; }
-  /* 2026-12-02: bold labels, regular values. Bold labels and ROST are wider, so the font steps down (11px; 10.5px at 360px) to buy the gap (8px; 5px at 360px); the CI browser renders wider than local, so the line keeps about 30px spare there. It must stay on one row at 402, 390 and 360px. */
-  .roster-table .r-rater .r-lbl { font-weight: 700; }
 }
 /* iPhone widths and narrower (2026-12-01): sized to still fit one row with a wide fallback font (DejaVu Sans, what the CI runner draws), so it has room to spare with SF Pro. */
 @media (max-width: 430px) {
@@ -886,8 +920,8 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
   .icon-btn { min-width: 40px; min-height: 40px; display: inline-flex; align-items: center; justify-content: center; }
   .pos-toggles { gap: 4px; }
   .pos-toggles button { min-width: 32px; min-height: 34px; font-size: 12px; padding: 2px 6px; }
-  .roster-table select { min-height: 40px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
   .btn.small { min-height: 36px; padding: 4px 12px; }
+  .r-acts .btn, .pos-menu-btn { min-height: 38px; padding-top: 0; padding-bottom: 0; }
   .segmented button, .mode-switch button { min-height: 40px; }
   .pos-btn { width: 52px; min-height: 44px; font-size: 13px; }
   .seat { grid-template-columns: 52px minmax(0, 1fr); }
@@ -900,7 +934,15 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
   .period-row { grid-template-columns: 1fr 140px 140px 40px; }
 }
 @media (pointer: coarse) and (max-width: 560px) {
-  .period-row { grid-template-columns: minmax(64px, 0.8fr) minmax(0, 1.4fr) minmax(0, 1.4fr) 32px; }
+  /* 2026-12-22: at 16px (the no-zoom rule) the name and two dates no longer fit on one line below ~430px, and the name was cut to "Round". The name keeps a readable floor from 431px up; on narrower phones each round is two lines: name and remove, then the two dates. */
+  .period-row { grid-template-columns: minmax(84px, 0.9fr) minmax(0, 1.2fr) minmax(0, 1.2fr) 32px; }
+}
+@media (pointer: coarse) and (max-width: 430px) {
+  .period-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 32px; grid-template-areas: 'name name rm' 'start end .'; row-gap: 6px; }
+  .period-row > :nth-child(1) { grid-area: name; }
+  .period-row > :nth-child(2) { grid-area: start; }
+  .period-row > :nth-child(3) { grid-area: end; }
+  .period-row > :nth-child(4) { grid-area: rm; }
 }
 
 
@@ -909,7 +951,11 @@ h3 { font-size: 13px; margin: 16px 0 6px; }
    area's destinations are the tab row beneath. */
 .tabbar .area-row { display: flex; align-items: center; gap: 12px; padding-top: 6px; }
 .areas { display: flex; gap: 4px; margin-right: auto; min-width: 0; }
-.area { border: 0; background: none; padding: 5px 10px; border-radius: 8px; font-size: 14px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+/* Six areas (Teams, 2026-12-13) keep their original sizes. Where they do not fit one row (a phone narrower than about 340px, or 601-720px, or a wide fallback font), the row scrolls sideways inside itself, without a scrollbar, and the page never does. The padding and negative margin keep the corner "!" marks from being clipped. */
+.areas { overflow-x: auto; scrollbar-width: none; padding-top: 8px; margin-top: -8px; }
+.areas::-webkit-scrollbar { display: none; }
+.area { flex: none; }
+.area { border: 0; background: none; padding: 7px 12px; border-radius: 8px; font-size: 16px; font-weight: 700; color: var(--muted); white-space: nowrap; }
 .area:hover { color: var(--text); background: var(--surface-2); }
 .area[aria-current='true'] { color: var(--accent); background: var(--accent-soft); }
 /* League Settings is a My Team page (2026-11-26), set to the old dialog's width. On phones the lineup-slot
@@ -945,6 +991,14 @@ input[aria-invalid='true'] { border-color: var(--bad); }
 .eval-table tbody th.sticky .ev-pin:hover, .eval-table tbody th.sticky .ev-pin:focus-visible { opacity: 1; color: var(--accent); }
 .eval-table tbody th.sticky .ev-pin.on { opacity: 1; color: var(--accent); }
 @media (pointer: coarse) { .eval-table tbody th.sticky .ev-pin { width: 30px; height: 30px; } }
+/* The badge in that line (2026-12-27): no dot before it, so a space and 1px are the gap. `vertical-align: middle` centres a box on the lowercase letters, but this line is capitals (team, positions),
+   which left the badge 1.5px low; the offset moves only the badge, never the row's height. */
+.eval-table tbody th.sticky .ev-meta .inj-badge { margin-left: 1px; position: relative; top: -1.5px; }
+/* The line under the name keeps the pin icon's corner free (2026-12-27): text or a health badge that would reach the icon wraps instead. The space is the icon's distance from the cell's content edge plus 3px,
+   so it follows the cell's right padding (6px, or 2px at 600px and below) and the pin button's size (22px, or 30px on touch screens). */
+.eval-table tbody th.sticky .ev-meta { padding-right: 15px; }
+@media (max-width: 600px) { .eval-table tbody th.sticky .ev-meta { padding-right: 19px; } }
+@media (pointer: coarse) { .eval-table tbody th.sticky .ev-meta { padding-right: 23px; } }
 /* Pinned rows sit in their own tbody above the rest, in the same columns; a thicker line below them marks where the list begins. */
 .eval-table tbody.pinned-rows > tr:last-child > * { border-bottom: 3px solid #b3bac7; } /* muted gray, thicker than the 1px row lines; only under the bottom pinned row (2026-11-30) */
 /* Stat group dividers (2026-11-30): a thin line where the goalie stats and the Research columns start; same weight as the row lines. */
@@ -980,9 +1034,19 @@ input[aria-invalid='true'] { border-color: var(--bad); }
 .sort-basis-item:hover { background: var(--surface-2); }
 .sort-basis-item[aria-checked='true'] { color: var(--accent); font-weight: 700; }
 .sort-basis-check { display: inline-block; width: 12px; text-align: center; }
-/* Stat Display sits directly above Sort by (2026-11-30); the two labels share a width so the dropdowns line up. */
+/* Stat Display sits directly above Sort and Filter by (2026-11-30); on desktop the two labels share a width so the dropdowns line up. */
 .ev-menus { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-.ev-menus .sort-basis-label { min-width: 54px; }
+.ev-menus .sort-basis-label { min-width: 104px; }
+.ev-display { display: flex; align-items: center; gap: 10px; max-width: 100%; }
+.ev-key { font-size: 11.5px; line-height: 1.25; color: var(--muted); }
+.ev-key > span { white-space: nowrap; }
+/* Phones (PP-009): the Display button's text stays on one line; the key, also one line, drops beneath the menu when it does not fit beside it. */
+@media (max-width: 600px) {
+  .ev-menus { max-width: 100%; }
+  .ev-menus .sort-basis-label { min-width: 0; flex: none; }
+  .ev-display { flex-wrap: wrap; gap: 3px 8px; }
+  .ev-key { font-size: 10.5px; white-space: nowrap; }
+}
 .ev-legend { margin: 0; }
 .rank-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 16px; border-bottom: 1px solid var(--border); }
 .rank-controls .field { gap: 2px; }
@@ -996,11 +1060,14 @@ input[aria-invalid='true'] { border-color: var(--bad); }
   .tabbar .area-row { padding-top: 6px; gap: 8px; }
   /* Phones: each area name on two lines ("Games / Optimizer"), so all three fit. */
   .areas { gap: 2px; }
-  .area { width: min-content; padding: 5px 8px; white-space: normal; line-height: 1.15; text-align: center; }
+  .area { width: min-content; padding: 6px 3px; font-size: 12.5px; white-space: normal; line-height: 1.15; text-align: center; } /* five areas since the Matchup Planner (2026-12-09) */
+  .tabbar .area-row { gap: 4px; }
+  .areas { gap: 0; }
   /* The My Team mark sits on the button's corner on phones, so the two-line labels keep their width. */
   .area { position: relative; }
   .area .needs-mark { position: absolute; top: -7px; right: -7px; margin: 0; box-shadow: 0 0 0 2px var(--surface); }
   .areas .area:last-child .needs-mark { right: -3px; } /* Settings is the last area: keep its mark on screen at 360px */
+  .areas { margin-right: -12px; padding-right: 12px; } /* the row may use the page's right gutter before it scrolls */
   .eval-table th, .eval-table td { padding: 6px 6px; }
   .eval-table tbody th.sticky { white-space: normal; min-width: 112px; max-width: 132px; font-size: 13px; }
   .eval-table .ev-name { display: block; }
@@ -1159,11 +1226,8 @@ input[aria-invalid='true'] { border-color: var(--bad); }
 }
 
 /* Player Rater columns (2026-11-29). My Roster: the phone line is hidden on wider screens. */
-@media (min-width: 601px) { .roster-table .r-rater { display: none; } }
-.roster-table th.r-pr, .roster-table td.r-pr { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rater-foot { margin: 0; padding: 8px 14px; }
 @media (max-width: 380px) {
-  .roster-table .r-rater { gap: 2px 5px; font-size: 10.5px; }
 }
 
 /* None benchmark (2026-11-29): the raw value as one bold black number. */
@@ -1217,7 +1281,6 @@ input.needs-fill, .slot-row input.needs-fill { border-color: #b45309; box-shadow
     line-height: 20px;
   }
   .period-row input:not([type='checkbox']):not([type='radio']):not([type='hidden']):not([type='button']):not([type='submit']):not([type='file']) { line-height: 17.4px; }
-  .roster-table select { padding-left: 5px; padding-right: 5px; }
 }
 
 /* Daily Lineup Slots on phones (H12, 2026-12-02; one line, revised the same day): the name, count and the five position toggles share one line at 430px and narrower.
@@ -1242,7 +1305,6 @@ html.card-open, html.card-open body { overflow: hidden; }
 .card-rost { margin-top: 4px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .card-rost b { font-weight: 700; }
 .card-gp { margin-left: 10px; }
-.card-ir { color: #b45309; font-weight: 600; }
 /* Right side: the close control in the corner, the POS RK bubble beneath it with clear space between. */
 .card-rank { flex: none; width: var(--rk-w); display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
 .card-close { position: relative; flex: none; width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--muted); cursor: pointer; padding: 0; }
@@ -1255,6 +1317,13 @@ html.card-open, html.card-open body { overflow: hidden; }
 .card-rk-i { white-space: nowrap; }
 .card-rk-v[data-n='2'] { font-size: 14px; }
 .card-rk-v[data-n='3'] { font-size: 11px; line-height: 13px; height: auto; flex-wrap: wrap; }
+/* Roster status (Batch 3A): one wrapping line of small chips between the header and the ratings, so the pixel-tuned header is untouched. */
+.card-status { display: flex; flex-wrap: wrap; gap: 4px 6px; padding: 0 14px 8px; flex: none; }
+.card-chip { display: inline-block; max-width: 100%; padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 11.5px; line-height: 1.5; color: var(--muted); background: transparent; }
+.card-chip-active { color: var(--good); border-color: var(--good); }
+.card-chip-ir { color: #b45309; border-color: #b45309; }
+.card-chip-sched { color: var(--warn); background: var(--warn-soft); border-color: transparent; }
+.card-chip-opp { color: var(--accent); background: var(--accent-soft); border-color: transparent; font-weight: 600; }
 .card-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding: 0 14px 10px; border-bottom: 1px solid var(--border); flex: none; }
 .card-metric { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 4px 2px; border-radius: 8px; }
 .card-metric-l { font-size: 11px; font-weight: 600; color: var(--muted); white-space: nowrap; }
@@ -1282,6 +1351,9 @@ html.card-open, html.card-open body { overflow: hidden; }
 .card-table .card-season-row th, .card-table .card-season-row td { height: 35px; }
 .card-season-row td > span { position: absolute; top: 0; bottom: 0; right: 10px; display: flex; align-items: center; white-space: nowrap; }
 .card-none { color: var(--muted); }
+/* Team change (2026-12-16): a thin accent rule between the last game for the old NHL team and the first for the new one, with a small label held in the Date / Opp columns. */
+.card-table .card-move th, .card-table .card-move td { padding: 2px 10px; height: 20px; box-sizing: border-box; border-top: 2px solid var(--accent); border-bottom: 1px solid var(--border); background: var(--accent-soft); }
+.card-table .card-move .card-c-move { position: sticky; left: 0; z-index: 1; text-align: left; font-size: 11px; font-weight: 600; color: var(--accent); line-height: 14px; white-space: nowrap; }
 @media (max-width: 600px) {
   .card-backdrop { padding: 12px 10px; padding-top: max(12px, env(safe-area-inset-top)); padding-bottom: max(12px, env(safe-area-inset-bottom)); }
   .player-card { max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px); }
@@ -1289,6 +1361,8 @@ html.card-open, html.card-open body { overflow: hidden; }
   .card-id h2 { font-size: 17px; }
   .card-id { padding-top: 28.7px; }
   .card-metrics { padding: 0 10px 8px; }
+  .card-status { padding: 0 10px 6px; }
+  .card-table .card-move th, .card-table .card-move td { padding: 2px 8px; }
   .card-table th, .card-table td { padding: 7px 8px; }
   .card-season-row td > span { right: 8px; }
   .card-table .card-c-date { width: 46px; min-width: 46px; max-width: 46px; }
@@ -1298,6 +1372,9 @@ html.card-open, html.card-open body { overflow: hidden; }
 /* League Settings section headings (2026-12-02): larger than the input text, one size, weight and colour for Daily Lineup Slots, Adjust Player Position Eligibility, Scoring Categories and Fantasy Playoff Rounds. */
 .settings-page h3 { font-size: 17px; font-weight: 700; color: var(--text); margin: 22px 0 8px; }
 .settings-page h3.elig-head { margin: 22px 0 4px; }
+/* Required / Optional groups (Batch 1, 2026-12-13): a small rule-and-label heading above each group of sections; the sections keep their own headings. */
+.settings-page h3.settings-group { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); margin: 18px 0 0; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
+.settings-page h3.settings-group + h3 { margin-top: 14px; }
 .settings-page h3.elig-head button { all: unset; cursor: pointer; font: inherit; color: inherit; display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; }
 .settings-page h3.elig-head button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .settings-page h3.elig-head .elig-chev { width: 28px; height: 28px; margin: -4px 0; background: var(--accent-soft, rgba(37, 99, 235, 0.1)); }
@@ -1309,3 +1386,538 @@ html.card-open, html.card-open body { overflow: hidden; }
 .elig-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
 .elig-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; border-bottom: 1px solid var(--border); }
 @media (max-width: 600px) { .elig-body .ev-search { max-width: none; } }
+
+/* Matchup Planner (2026-12-09; three stages and Trade Lab's results form 2026-12-10): it reuses Trade Lab's tl-, tcs- and pp- styles; only what is its own is here. */
+.mp, .mp-results { min-width: 0; overflow-x: clip; }
+.mp-opp-name input { width: 100%; max-width: 360px; box-sizing: border-box; }
+/* Saved Opponent Team picker (2026-12-18): above the name field, same width. */
+.mp-saved { display: grid; gap: 4px; }
+.mp-saved select { width: 100%; max-width: 360px; box-sizing: border-box; }
+.mp-saved-status, .mp-saved-hint { margin: 0; }
+/* Visual audit D3 (2026-12-18): the opponent name field and the saved-team picker use the shared field look (`.search input`: 8px radius, --border, surface, focus ring). */
+.mp-opp-name input, .mp-saved select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.mp-saved select { padding-top: 0; padding-bottom: 0; height: calc(1lh + 18px); } /* a select sizes itself differently; this matches the input's line + padding + border */
+.mp-opp-name input:focus, .mp-saved select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+.mp-saved-status .btn { margin-left: 2px; }
+.mp-stages { width: 100%; }
+.mp-stages button { flex: 1 1 0; min-width: 0; }
+.tl-pending { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; background: var(--warn-soft); color: var(--text); font-size: 14px; }
+/* Navigation (2026-12-10): the three stages, the same on every stage; New Matchup is an action in the title row, styled apart. */
+.mp-nav { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; }
+.mp-nav .mp-stages { flex: 1 1 320px; width: auto; }
+.mp-new { flex: none; min-height: 38px; border-color: var(--bad); color: var(--bad); background: transparent; font-weight: 600; }
+.mp-new:hover { background: var(--bad-soft); }
+.mp-mine { min-height: 44px; padding: 8px 16px; font-weight: 600; border-color: var(--accent); color: var(--accent); background: var(--surface); } /* edit-my-own-team links: easy to see and tap, quieter than the primary actions */
+.mp-return { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.mp-return .btn { min-height: 44px; }
+.tcs-partial { font-style: normal; }
+.tcs-table .tcs-ref { font-style: italic; color: var(--muted); }
+.tcs-table th.tcs-ref { font-weight: 600; border-left: 1px dashed var(--border); }
+.tcs-mark { margin-left: 1px; }
+.mp-bd-sides { grid-template-columns: minmax(0, 1fr); } /* stacked on phones and narrow windows */
+@media (min-width: 900px) { .mp-bd-sides { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } .mp-bd-sides .pp-line { flex-wrap: wrap; } .mp-bd-sides .pp-calc { white-space: normal; text-align: right; } } /* side by side: You left, the opponent right */
+.mp-bd-sides .pp-name { white-space: normal; overflow: visible; }
+.mp-bd-sides .pp-line { align-items: baseline; }
+
+/* Category Breakdown rows: the original row, with the pencil laid over a reserved strip at its far right, so it never changes a row's height, wrapping or type (2026-12-24).
+   The target fills all the room there is: the row's full pitch (touching the rows above and below, never overlapping) and the strip out to the box's edge. The icon is sized apart from it. */
+.pp-lines:has(.mp-tools) > .pp-line { position: relative; padding-right: 26px; }
+.mp-tools { position: absolute; top: -1px; bottom: -1px; right: -10px; display: flex; }
+.mp-open { position: relative; display: flex; align-items: center; justify-content: flex-end; box-sizing: border-box; width: 34px; height: 100%; padding: 0 10px 0 0; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; } /* the pencil ends where the team's total does */
+.mp-open svg { flex: none; width: 16px; height: 16px; }
+.mp-open:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) { .mp-open:hover { color: var(--accent); } }
+@media (hover: none) { .pp-lines:has(.mp-tools) > .pp-line { padding-right: 38px; } .mp-open { width: 46px; } }
+@media (max-width: 480px) { .pp-lines:has(.mp-tools) > .pp-line { padding-right: 38px; } .mp-tools { right: -8px; } .mp-open { width: 44px; padding-right: 9px; } .mp-open svg { width: 19px; height: 19px; } .mp-off .mp-skater { min-height: 34.8px; justify-content: center; } } /* two-line rows: a taller target, room for a larger icon; an IR row has one line but keeps the height */
+/* Touch: the target also takes the blank margin just outside the box (invisible, nothing else is there). */
+@media (hover: none), (max-width: 480px) { .mp-open::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; right: -8px; } }
+/* A scoreboard number leads to its own team's calculation, a label to both teams'. No underline (owner 2026-12-24): a medium weight says it, and the cell tints under the pointer. The whole cell is the target. */
+.tcs-val { padding: 0; border: 0; background: none; font: inherit; font-weight: 500; letter-spacing: inherit; font-variant-numeric: inherit; color: inherit; text-align: inherit; cursor: pointer; }
+.tcs-val::after { content: ''; position: absolute; inset: 0; border-radius: 6px; }
+.tcs-val:focus-visible { outline: none; }
+.tcs-val:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (hover: hover) { .tcs-val:hover::after { background: color-mix(in srgb, var(--accent) 8%, transparent); } }
+.tcs-val:active::after { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+#mp-breakdown [data-breakdown] { scroll-margin: 64px 0 16px; }
+#mp-breakdown [data-breakdown]:focus { outline: none; } /* focus lands here so the keyboard and screen readers carry on from the calculation; no outline (owner 2026-12-24) */
+.mp-edited { color: var(--accent); }
+/* A fantasy IR spot, not a health status, so not the site's badge (2026-12-24): the badge's red text alone, the same on both teams' boxes, centered on the capitals of the name beside it. */
+.mp-ir { margin-left: 5px; font-size: 10px; font-weight: 700; line-height: 1; vertical-align: 1px; color: #9b1c1c; white-space: nowrap; }
+.mp-off { margin-top: 8px; padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--muted) 22%, transparent); }
+
+/* Matchup Projections: one skater's projected games, each a section of three-column statistic tiles. Its own look on the site's palette; every rule is scoped to .mpj. */
+.mpj { width: 100%; max-width: 640px; margin: 0 auto; display: grid; gap: 10px; scroll-margin-top: 56px; }
+.mpj button { font: inherit; }
+.mpj-back { justify-self: start; border: 0; background: none; padding: 8px 10px 8px 0; color: var(--accent); font-weight: 600; }
+.mpj-head { padding-bottom: 6px; }
+.mpj-head h2 { margin: 0 0 6px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); outline: none; }
+/* The page's actions on one row: Back where it always was, then the reset and Save at the right (this page and Individual Player Production Rates). */
+.mpj-bar { display: flex; align-items: center; gap: 8px; }
+.mpj-bar .mpj-back { margin-right: auto; align-self: flex-start; }
+.mpj .mpj-commit { flex: none; min-height: 32px; padding: 0 12px; font-size: 13px; font-weight: 600; }
+@media (hover: none) { .mpj .mpj-commit { min-height: 40px; } }
+@media (max-width: 400px) { .mpj .mpj-bar .btn { padding: 0 8px; } }
+.mpj .mpj-reset { flex: none; min-height: 32px; font-size: 13px; white-space: nowrap; color: var(--muted); background: none; }
+@media (hover: none) { .mpj .mpj-reset { min-height: 40px; padding: 0 12px; } }
+.mpj-player { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; overflow-wrap: anywhere; margin-bottom: 4px; }
+.mpj-context { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.mpj-game { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow); overflow: hidden; }
+.mpj-game h3 { margin: 0; font-size: inherit; }
+.mpj .mpj-game-head { display: flex; align-items: baseline; gap: 8px; width: 100%; min-height: 48px; padding: 13px 14px; border: 0; background: none; text-align: left; font-weight: 400; }
+.mpj-date { font-weight: 650; font-size: 15px; }
+.mpj-opp { color: var(--muted); font-size: 14px; }
+.mpj-spot { padding: 1px 7px; border-radius: 999px; background: var(--surface-2); color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.mpj-count { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--accent); }
+.mpj-chev { align-self: center; flex: none; margin-left: auto; color: var(--muted); transition: transform 0.16s ease; }
+.mpj-count + .mpj-chev { margin-left: 0; }
+.mpj-game.open .mpj-chev { transform: rotate(180deg); }
+.mpj-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0 10px 10px; }
+.mpj-grid[hidden] { display: none; }
+.mpj-tile { position: relative; min-width: 0; min-height: 76px; border-radius: 10px; background: var(--bg); }
+.mpj .mpj-open { display: flex; flex-direction: column; justify-content: space-between; gap: 4px; width: 100%; height: 100%; padding: 9px 10px 8px; border: 0; border-radius: 10px; background: none; text-align: left; }
+.mpj-name { font-size: 11.5px; line-height: 1.25; font-weight: 500; color: var(--muted); overflow-wrap: break-word; }
+.mpj-value { font-size: 23px; line-height: 1.15; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.mpj-value > span { border-bottom: 1.5px dotted color-mix(in srgb, var(--muted) 45%, transparent); } /* the one sign that a number can be edited */
+/* Calculated from other tiles: no fill and no underline, so only editable tiles look touchable; it follows its parts and never opens. */
+.mpj-tile.derived { display: flex; flex-direction: column; justify-content: space-between; gap: 4px; padding: 9px 10px 8px; background: none; }
+.mpj-tile.derived .mpj-value { font-weight: 500; color: var(--muted); border-bottom: 1.5px solid transparent; }
+.mpj-tile.derived.changed .mpj-value { color: var(--accent); }
+.mpj-value.none { color: var(--muted); font-size: 17px; font-weight: 500; }
+@media (hover: hover) { .mpj-open:hover { background: var(--accent-soft) !important; } .mpj-open:hover .mpj-value > span { border-bottom-color: var(--accent); } }
+.mpj :is(.mpj-open, .mpj-game-head, .mpj-restore, .mpj-back):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mpj-tile.edited { background: var(--accent-soft); }
+.mpj-tile.edited .mpj-value { color: var(--accent); }
+.mpj .mpj-restore { position: absolute; right: 0; bottom: 0; display: grid; place-items: center; width: 34px; height: 36px; padding: 0; border: 0; background: none; color: var(--accent); border-radius: 10px; }
+.mpj-tile.editing { display: flex; flex-direction: column; justify-content: space-between; gap: 5px; padding: 9px 7px 7px; background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--accent); }
+.mpj-tile.editing .mpj-name { padding: 0 3px; }
+.mpj-tile input { width: 100%; min-width: 0; height: 32px; padding: 0 3px; border: 0; border-bottom: 1.5px solid var(--accent); border-radius: 0; background: none; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; outline: none; }
+.mpj-max { padding: 0 3px; font-size: 11px; line-height: 1.2; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
+.mpj-tile.editing.restorable input { padding-right: 28px; }
+.mpj-value.raw { overflow: hidden; font-size: 19px; white-space: nowrap; text-overflow: ellipsis; } /* not usable: shown exactly as typed */
+.mpj-tile.restorable .mpj-value.raw { max-width: calc(100% - 20px); }
+/* A value to correct (2026-12-25): a softened red, calm on purpose, with a small mark so it is not color alone. The list under the header speaks the same way. */
+.mpj { --fix: #8f3f3a; --fix-line: #cb8f8a; --fix-soft: #fdf5f4; }
+.mpj-tile.invalid { background: var(--fix-soft); box-shadow: inset 0 0 0 1.5px var(--fix-line); }
+.mpj-tile.invalid .mpj-name { padding-right: 16px; }
+.mpj-tile.invalid .mpj-value { color: var(--fix); }
+.mpj-tile.invalid input { border-bottom-color: var(--fix-line); }
+.mpj-alert { flex: none; color: var(--fix); }
+.mpj-tile .mpj-alert { position: absolute; top: 9px; right: 8px; pointer-events: none; }
+.mpj-errors { display: grid; gap: 4px; margin: 0; padding: 9px 12px; border: 1px solid var(--fix-line); border-radius: 10px; background: var(--fix-soft); color: var(--fix); font-size: 13px; line-height: 1.4; list-style: none; }
+.mpj-errors li { display: flex; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
+.mpj-errors .mpj-alert { margin-top: 2px; }
+@media (min-width: 640px) { .mpj-grid { gap: 8px; padding: 0 14px 14px; } .mpj .mpj-open, .mpj-tile.derived { padding: 11px 13px 10px; } .mpj-tile { min-height: 84px; } .mpj .mpj-game-head { padding-left: 18px; padding-right: 18px; } .mpj-name { font-size: 12.5px; } .mpj-value { font-size: 26px; } }
+@media (prefers-reduced-motion: reduce) { .mpj-chev { transition: none; } }
+
+/* Individual Player Production Rates (2026-12-24): the page above (.mpj, its Back, reset button, title, context line and cards), with its actions on one bar and a timeframe select on each player's row. */
+.ipa-head { padding-bottom: 6px; }
+.ipa-head h2 { margin-top: 0; outline: none; }
+.ipa-teams { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); width: 100%; }
+.ipa-teams button { min-width: 0; min-height: 34px; padding: 4px 10px; line-height: 1.2; overflow-wrap: anywhere; } /* a long team name takes a second line, never cut */
+.ipa .ipa-team { overflow: visible; } /* the note on an unusable range hangs below its row */
+.ipa-row { display: flex; align-items: center; gap: 10px; padding: 4px 14px; border-top: 1px solid var(--border); }
+.ipa-row:first-child { border-top: 0; }
+.ipa-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; line-height: 1.4; }
+/* The dropdown (PlayerRateControl.tsx): its text is drawn, the real select lies invisible over all of it, and the inputs over the select. */
+.ipa-rate { position: relative; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; box-sizing: border-box; width: 142px; height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--muted); font-size: 13.5px; white-space: nowrap; }
+.ipa-rate.own { border-color: var(--accent); color: var(--accent); font-weight: 600; } /* a timeframe of his own */
+.ipa-rate.bad { border-color: var(--bad); color: var(--bad); }
+.ipa-rate select { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: 0; cursor: pointer; }
+.ipa-rate option { color: var(--text); font-weight: 400; }
+.ipa-rate:has(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ipa-rate > svg { flex: none; width: 12px; height: 12px; pointer-events: none; }
+.ipa-rate-text { display: flex; align-items: center; gap: 5px; min-width: 0; pointer-events: none; }
+.ipa-rate-text > span { position: relative; top: 1px; } /* level with the name and the inputs */
+.ipa-rate-text input { position: relative; box-sizing: border-box; height: 24px; margin: 0; padding: 0 2px; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); border-radius: 5px; background: var(--surface); color: var(--text); font: inherit; font-weight: 500; line-height: 20px; pointer-events: auto; }
+.ipa-rate-text input[aria-invalid='true'] { border-color: var(--bad); }
+.ipa-rate-text input:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+.ipa-rate[data-basis='days'] input { width: 34px; text-align: center; }
+.ipa-rate[data-basis='range'] { width: auto; }
+.ipa-date { position: relative; display: inline-flex; align-items: center; height: 100%; }
+.ipa-date-text { display: none; }
+.ipa-date input { width: 122px; font-size: 13px; }
+.ipa-issue { position: absolute; z-index: 5; top: calc(100% + 3px); right: 0; padding: 4px 8px; border-radius: 6px; background: var(--bad); color: #fff; font-size: 12px; font-weight: 500; pointer-events: none; opacity: 0; } /* over the page, so the row keeps its height */
+.ipa-rate:focus-within .ipa-issue, .ipa-rate:hover .ipa-issue { opacity: 1; }
+/* Touch and phone widths: a date is its short text (Nov 23) with the real date input invisible over it; a tap opens the calendar. */
+@media (hover: none), (max-width: 600px) {
+  .ipa-rate[data-basis='range'] { width: 142px; }
+  .ipa-rate[data-basis='range'] .ipa-rate-text { gap: 2px; height: 100%; }
+  .ipa-date-text { display: inline; border-bottom: 1px dashed currentColor; line-height: 1.25; }
+  .ipa-date input { position: absolute; inset: 0 -3px; width: calc(100% + 6px); height: 100%; opacity: 0; cursor: pointer; }
+  .ipa-date:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 4px; }
+}
+.confirm-actions:has(.btn:nth-child(3)) .btn { padding: 0 10px; }
+@media (hover: none) { .ipa-rate { height: 40px; } .ipa-teams button { min-height: 40px; } .ipa-rate[data-basis='days'] input { width: 40px; height: 32px; margin: 0 -2px; transform: scale(0.875); } } /* the day count keeps 16px (no zoom on focus) and is drawn at the size of the words around it */
+@media (min-width: 640px) { .ipa-row { padding-left: 18px; padding-right: 18px; } }
+/* The way in, directly under the matchup's timeframe selector and exactly as wide as its options; their inputs stay beside them, or below on narrow windows. */
+.mp-resets { display: flex; gap: 8px; outline: none; }
+.mp-resets .btn { min-height: 32px; font-size: 13px; line-height: 1.25; }
+.mp-resets span { white-space: nowrap; }
+@media (hover: none) { .mp-resets .btn { min-height: 40px; } }
+@media (max-width: 480px) { .mp-resets .btn { flex: 1 1 0; min-width: 0; min-height: 44px; padding: 4px 6px; } .mp-resets span { display: block; } }
+.mp-rate { display: grid; grid-template-columns: max-content; align-items: center; gap: 8px 10px; }
+.mp-rate .impact-controls { display: contents; }
+@media (min-width: 601px) { .tl-card-head:has(.mp-rate) { align-items: flex-start; } .tl-card-head:has(.mp-rate) h3 { line-height: 34px; } } /* the label sits beside the selector, not between it and the button */
+/* This page's reset and the button that opens it (2026-12-24): a firmer outline and a light tint, clearly a control and clearly not the primary one. */
+.btn.mp-soft, .mpj .mpj-reset.mp-soft { border: 1.5px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 7%, var(--surface)); color: var(--text); }
+.btn.mp-soft:active:not(:disabled) { background: var(--accent-soft); }
+@media (hover: hover) { .btn.mp-soft:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); } }
+.mp-adjust { grid-column: 1; min-height: 34px; padding: 4px 10px; font-size: 13px; font-weight: 600; }
+@media (max-width: 879px) { .mp-rate .impact-slot:empty { display: none; } }
+@media (min-width: 880px) { .mp-rate { grid-template-columns: max-content 330px; } }
+@media (max-width: 600px) { .mp-rate { grid-template-columns: minmax(0, 1fr); width: 100%; } }
+@media (hover: none) { .mp-adjust { min-height: 40px; } }
+
+/* Stats Normalizer windows (2026-12-10): the Last X days / Custom range inputs sit beside the Season select. */
+.bench-window { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+.bench-window input[type='number'] { width: 72px; box-sizing: border-box; height: 32px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.bench-window label { display: inline-flex; align-items: center; gap: 6px; }
+.bench-window input[type='date'] { width: 142px; box-sizing: border-box; height: 32px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 14px; }
+.bench-window input[aria-invalid='true'] { border-color: var(--bad, #b3261e); }
+@media (max-width: 600px) {
+  .bench-window { flex: 1 1 100%; }
+  .bench-window input[type='number'], .bench-window input[type='date'] { font-size: 16px; height: 36px; }
+  .bench-window input[type='date'] { flex: 1 1 0; min-width: 0; width: auto; }
+  .bench-window label { flex: 1 1 0; min-width: 0; }
+}
+/* Small tablets (601-860px): the area names keep their former size (the larger desktop size needs about 800px on one row with a wide fallback font). */
+@media (min-width: 601px) and (max-width: 860px) {
+  .area { font-size: 14px; padding: 5px 10px; }
+}
+/* Very narrow phones (≤ 340px): a little smaller so the grid fits a 320px screen. */
+@media (max-width: 340px) {
+  .area { font-size: 12px; }
+}
+
+/* Matchup Planner scoreboard (2026-12-10): team-specific markers, selectable category labels, notes. A marker sits at the far right of its own team's cell. */
+.tcs-table td.tcs-num { position: relative; }
+.tcs-flag { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); font-size: 12px; font-weight: 700; font-style: normal; color: var(--muted); line-height: 1; }
+/* The marker's room is as small as it can be: a wider reserve made the table need scrolling on windows up to ~950px (it needs ~800px of its own). */
+@media (min-width: 601px) { .tcs-table.tcs-flags tbody td.tcs-num { padding-left: 2px; padding-right: 14px; } .tcs-flag { right: 1px; font-size: 10px; } }
+.tcs-cat { border: 0; background: none; font: inherit; letter-spacing: inherit; color: var(--text); font-weight: 600; padding: 6px 4px; min-height: 32px; cursor: pointer; border-radius: 6px; }
+.tcs-ref .tcs-cat { color: inherit; }
+@media (hover: hover) { .tcs-cat:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); } }
+.tcs-cat:active { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.tcs-cat[aria-pressed='true'] { color: var(--accent); }
+.mp-hint { margin: 0; }
+.pp-missing em { font-style: italic; }
+.pp-combined { border-top: 1px dashed var(--border); padding-top: 4px; }
+.pp-net.pp-np { font-size: 13px; font-weight: 600; letter-spacing: 0; }
+.tcs-rec + .tcs-np { display: block; margin-top: 3px; font-size: 13px; font-weight: 700; letter-spacing: 0.03em; color: var(--muted); text-align: center; white-space: nowrap; }
+@media (max-width: 600px) { .tcs-rec + .tcs-np { margin-top: 1px; font-size: 12px; } .tcs-table tbody td.tcs-recc { flex-direction: column; } } /* the phone grid cell is a flex row: stack the record over its NP count */
+
+/* Player Card roster actions (Batch 2): a compact row under the status chips, and the review that replaces it until Confirm or Cancel. */
+.card-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 14px 8px; flex: none; }
+.card-review { flex: none; margin: 0 14px 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); max-height: 42vh; overflow: auto; }
+.card-review-title { font-size: 14px; }
+.card-review-list { margin: 6px 0 0; padding-left: 18px; }
+.card-review p { margin: 6px 0 0; }
+.card-review .notice { margin: 6px 0 0; }
+.card-review-note { color: var(--warn); }
+.card-review-buttons { display: flex; gap: 6px; margin-top: 8px; }
+@media (max-width: 600px) {
+  .card-actions { padding: 6px 10px 6px; }
+  .card-review { margin: 0 10px 6px; }
+}
+
+/* Phone in landscape (2026-12-30): the header parts share one wrapping row and the ratings become one short line, so the game log gets the height. Touch screens only; portrait and desktop are
+ * unchanged (`.card-top` and the two header boxes have no box of their own here). The game log itself is not restyled. */
+.card-top { display: contents; }
+@media (orientation: landscape) and (max-height: 500px) and (pointer: coarse) {
+  .card-backdrop { padding: 4px 8px; }
+  .player-card { width: min(900px, 100%); max-height: calc(100vh - 8px); max-height: calc(100dvh - 8px); }
+  .card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; flex: none; padding: 5px 10px 4px 12px; }
+  .card-head, .card-rank { display: contents; }
+  .card-id { order: 1; flex: 1 1 0; min-width: 150px; display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; padding-top: 0; }
+  .card-id h2 { font-size: 16px; }
+  .card-sub { margin-top: 0; align-items: center; }
+  .card-rost { margin-top: 0; }
+  .card-sub, .card-rost, .card-top .inj-chip, .card-top .card-chip { font-size: 13px; }
+  .card-status { order: 2; max-width: min(240px, 22vw); padding: 0; }
+  .card-top .card-chip { border-radius: 10px; line-height: 1.3; }
+  .card-top .card-actions { order: 3; padding: 0; }
+  .card-rk { order: 4; width: auto; flex-direction: row; align-items: center; gap: 6px; padding: 4px 8px; }
+  .card-rk-v, .card-rk-v[data-n] { font-size: 13px; line-height: 24px; height: 24px; flex-wrap: nowrap; }
+  .card-close { order: 5; }
+  .card-top .card-review { order: 6; flex-basis: 100%; margin: 0; }
+  .card-metrics { padding: 0 12px 4px; }
+  .card-metric { flex-direction: row; justify-content: center; align-items: baseline; gap: 6px; padding: 1px 2px; }
+  .card-metric-v { font-size: 14px; }
+}
+
+/* Team name field (2026-12-14): one compact line above the roster on Teams › My Team. */
+.team-name { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; }
+.team-name label { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); flex: none; }
+.team-name input { flex: 0 1 280px; min-width: 0; font-size: 16px; font-weight: 700; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.card-actions .btn { display: inline-flex; align-items: center; gap: 6px; }
+.btn.act-add { background: var(--good); border-color: var(--good); color: #fff; }
+.btn.act-add:hover { background: var(--good); filter: brightness(1.08); }
+.btn.act-ir { background: var(--warn-soft); border-color: var(--warn); color: var(--warn); }
+.btn.act-ir:hover { background: var(--warn-soft); filter: brightness(0.97); }
+.btn.act-activate { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.btn.act-activate:hover { background: var(--accent-soft); filter: brightness(0.97); }
+.btn.act-trade { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.btn.act-trade:hover { filter: brightness(0.97); }
+.card-chip-mine { color: var(--good); border-color: var(--good); }
+.card-chip-team { color: var(--accent); border-color: var(--accent); font-weight: 600; }
+
+/* Full-roster Add (Batch 3, R49): name, team, positions and health status on the left (on a second line only when they don't fit), the actions on the right. */
+.guided { max-width: 640px; }
+.guided-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.guided-title { font-size: 16px; margin: 0; }
+.guided-buttons { display: flex; gap: 6px; }
+.guided .notice { margin: 0 0 8px; }
+.guided-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.guided-row { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--border); }
+.guided-row:first-child { border-top: 0; }
+.guided-player { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
+.guided-name { min-width: 0; overflow-wrap: anywhere; }
+.guided-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.guided-sub { padding: 4px 8px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; font-weight: 600; }
+.guided-sub:first-child { border-top: 0; }
+.guided .ir-swap .notice { margin: 0; }
+.guided-row .btn { display: inline-flex; align-items: center; gap: 5px; flex: none; min-height: 36px; padding: 0 9px; font-size: 13px; }
+@media (max-width: 360px) {
+  .guided-row { gap: 4px; padding: 4px 6px; }
+  .guided-row .btn { padding: 0 7px; gap: 4px; }
+}
+
+/* Bulk-add roster room (2026-12-18): the players an import could not add wait here while the user frees spots (IR first, drops only when IR cannot free enough). Reuses the guided rows. */
+
+/* My Team and the Matchup opponent roster (Batch B): one compact row per player: star, name (team beneath on phones), positions, Drop and Move to IR / Activate. */
+.roster-list { list-style: none; margin: 0; padding: 0; }
+.rrow { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 12px; border-top: 1px solid var(--border); }
+.rrow:first-child { border-top: 0; }
+.rrow.missing { gap: 8px; }
+.rrow.missing .icon-btn { margin-left: auto; }
+.r-name { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 4px; font-weight: 600; }
+.r-name .star { flex: none; }
+.r-name-text { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 0; }
+/* The full name is never cut off (owner 2026-12-17): a name too long for the space beside the controls wraps onto a second line (at word breaks; a single over-long word breaks too). */
+.r-name-text .name-link { display: block; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: break-word; text-align: left; }
+.r-name-line > span:first-child { overflow-wrap: break-word; }
+.r-name-text > * { min-width: 0; max-width: 100%; }
+.r-team { color: var(--muted); font-weight: 400; font-size: 13px; }
+.r-acts { display: inline-flex; gap: 6px; flex: none; }
+.r-acts .btn { display: inline-flex; align-items: center; gap: 5px; flex: none; min-height: 32px; padding: 0 9px; font-size: 13px; }
+/* My Team / Opponent Team Drop (owner request 2026-12-17): a soft red tint with dark red text instead of the solid red box; the Player Card keeps its solid .btn.danger. */
+.r-acts .btn.r-act-drop { background: #fbe4dc; border-color: #f0b9a5; color: #9a3412; box-shadow: none; }
+.r-acts .btn.r-act-drop:hover { background: #f8d3c5; border-color: #e79d82; filter: none; }
+.r-acts .btn.r-act-drop:focus-visible { outline: 2px solid color-mix(in srgb, var(--bad) 55%, transparent); outline-offset: 2px; }
+.r-confirm { flex: 1 0 100%; }
+.r-confirm .card-review { margin: 0; max-height: none; }
+/* Full-IR swap (2026-12-16): the message sits directly above the IR players, with Cancel beside it. */
+.ir-swap { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--border); }
+.ir-swap .notice { flex: 1 1 auto; min-width: 0; font-weight: 600; }
+.pos-menu { position: relative; flex: none; }
+.pos-menu-btn { display: inline-flex; align-items: center; gap: 3px; min-height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font-size: 13px; font-weight: 700; cursor: pointer; }
+.pos-menu-btn.overridden { border-color: var(--accent); }
+.pos-chev { font-size: 10px; color: var(--muted); }
+.pos-pop { position: absolute; z-index: 30; top: calc(100% + 4px); right: 0; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 20px rgb(0 0 0 / 15%); }
+.pos-pop-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+@media (max-width: 600px) {
+  .rrow { padding: 6px 10px; gap: 4px 6px; }
+  .r-acts { gap: 4px; }
+  .r-acts .btn { padding: 0 8px; }
+  .pos-menu { position: static; }
+  .pos-pop { right: auto; left: 10px; }
+}
+@media (max-width: 420px) {
+  .r-ir-pre { display: none; }
+  /* A little more room for the full name on small phones (2026-12-17): tighter row padding, gaps and button padding; heights and tap targets unchanged. */
+  .rrow { padding: 6px 8px; gap: 4px; }
+  .r-acts .btn { padding: 0 6px; gap: 4px; }
+}
+
+/* Opponent Teams (compact layout 2026-12-16): a short panel (title + Add Team in the head, one control row in the body) above the selected team's roster; and the Stats Normalizer's pool selector. */
+.opp-head { padding: 8px 14px; flex-wrap: nowrap; min-height: 43px; box-sizing: border-box; } /* the same height with or without the Add Team button, so switching modes does not shift the page */
+.opp-add-btn { flex: none; }
+.opp-teams { display: flex; flex-direction: column; gap: 6px; padding-top: 10px; padding-bottom: 10px; }
+.opp-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.opp-field { flex: 1 1 auto; min-width: 0; max-width: 420px; height: 36px; box-sizing: border-box; padding: 4px 8px; font: inherit; font-size: 16px; font-weight: 600; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+.opp-btn { flex: none; height: 36px; white-space: nowrap; }
+.opp-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--muted); cursor: pointer; }
+.opp-icon:hover { border-color: var(--accent); color: var(--accent); }
+.opp-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.opp-delete { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, transparent); }
+.opp-delete:hover { background: var(--bad-soft); border-color: color-mix(in srgb, var(--bad) 60%, transparent); color: var(--bad); }
+.opp-delete:focus-visible { outline-color: color-mix(in srgb, var(--bad) 50%, transparent); }
+.opp-error, .opp-note { margin: 0; }
+.opp-error { color: var(--bad); }
+.opp-confirm { flex-wrap: wrap; font-size: 14px; row-gap: 6px; }
+.opp-confirm-text { flex: 1 1 200px; min-width: 0; }
+.opp-confirm-btns { display: inline-flex; gap: 6px; flex: none; }
+/* Overview (owner 2026-12-17): every team as a compact row (name, player count, chevron); two or more columns where they fit. The open team's head: back button, name and count, icons. */
+.opp-team-head { gap: 6px; }
+.opp-team-head:last-child { border-bottom: 0; }
+/* The unified Teams selector (2026-12-22): one select for My Team (first) and the saved Opponent Teams, with Rename, Delete and Add Team beside it. */
+.opp-pick { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+.opp-pick-label { flex: none; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.opp-select { flex: 0 1 340px; min-width: 0; min-height: 36px; padding: 4px 8px; font: inherit; font-size: 16px; font-weight: 700; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+@media (max-width: 600px) {
+  /* Phones: the selector takes its own full line; Rename, Delete and Add Team share the line below it. */
+  .opp-team-head { flex-wrap: wrap; row-gap: 8px; }
+  .opp-pick { flex-basis: 100%; }
+  .opp-select { flex: 1 1 auto; }
+  .opp-add-btn { margin-left: auto; }
+}
+.eval-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.pool-pick { display: inline-flex; min-width: 0; }
+.pool-pick select { max-width: 100%; min-width: 0; min-height: 34px; padding: 4px 8px; font-size: 14px; font-weight: 600; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
+@media (max-width: 600px) {
+  .opp-field { max-width: none; }
+  .pool-pick { flex: 1 1 100%; }
+  .pool-pick select { width: 100%; }
+}
+
+/* Injury status (2026-12-15; the Player Card editor became a header chip with a menu 2026-12-16) and the compact badge shown beside a player's name in rosters and lineups. */
+.injury-ctl { position: relative; display: inline-flex; align-items: center; }
+.inj-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 0; padding: 0 6px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font: inherit; font-size: 11px; font-weight: 600; line-height: 18px; cursor: pointer; }
+.inj-chip[data-status='out'] { background: #fde8e8; border-color: #f3c2c2; color: #9b1c1c; }
+.inj-chip[data-status='dtd'] { background: #fff4d6; border-color: #f0dca0; color: #7a5200; }
+.injury-pop { position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; min-width: 168px; display: flex; flex-direction: column; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18); font-size: 13px; color: var(--text); }
+.injury-pop button { display: flex; align-items: center; gap: 6px; min-height: 30px; padding: 2px 8px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.injury-pop button[aria-checked='true']::before { content: '✓'; font-weight: 700; }
+.injury-pop button[aria-checked='false'] { padding-left: 21px; }
+.injury-pop button:hover { background: rgba(0, 0, 0, 0.06); }
+.injury-pop .injury-pop-reset { color: #0b63c4; font-weight: 600; }
+.inj-badge { display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 4px; font-size: 10px; font-weight: 700; line-height: 16px; vertical-align: middle; background: #fde8e8; color: #9b1c1c; white-space: nowrap; }
+.inj-badge[data-out='false'] { background: #fff4d6; color: #7a5200; }
+
+/* My Team / Opponent Team rows (owner request 2026-12-17): the full name on the first line; the team, then the injury badge, on the second. */
+.r-name-line { flex: 0 1 auto; display: flex; align-items: center; min-width: 0; max-width: 100%; }
+.r-name-line > span:first-child { min-width: 0; }
+.r-meta { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.r-meta .r-team { flex: none; }
+.r-meta .inj-badge { flex: none; margin-left: 0; }
+
+/* Stats Normalizer Filters panel (2026-12-17): a "Filters" button with chips for the active filters; open, the fields and Reset filters. Collapsed by default. */
+.filters { padding: 0; }
+.filters-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 12px; }
+.filters-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+.filters-toggle:hover { border-color: var(--accent); color: var(--accent); }
+.filters-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.filters-toggle[aria-expanded='true'] { border-color: var(--accent); color: var(--accent); }
+.filters-chev { transition: transform 0.15s; }
+.filters-toggle[aria-expanded='true'] .filters-chev { transform: rotate(180deg); }
+.filters-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 11px; line-height: 1; }
+.filters-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.filters-chips li { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.filters-chips button { border: 0; background: none; color: inherit; font-size: 15px; line-height: 1; padding: 2px 6px; border-radius: 999px; cursor: pointer; }
+.filters-chips button:hover { background: rgba(11, 107, 203, 0.14); }
+.filters-body { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 20px; padding: 10px 12px 12px; border-top: 1px solid var(--border); }
+.filters-body[hidden] { display: none; }
+.filters-field { display: grid; gap: 4px; min-width: 0; }
+.filters-field > .small.muted:first-child { font-size: 12px; }
+.filters-field select { min-height: 34px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-size: 14px; max-width: 100%; }
+.filters-body .pool-pick select { font-weight: 600; }
+.conds { flex: 1 1 100%; }
+.cond-row { display: grid; grid-template-columns: minmax(0, 260px) 64px auto 34px; justify-content: start; align-items: center; gap: 6px; }
+.cond-metric { width: 100%; min-width: 0; }
+.cond-op { width: 100%; text-align: center; }
+.cond-value { display: inline-flex; align-items: center; gap: 4px; }
+.cond-value input { width: 72px; min-height: 34px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font: inherit; font-size: 14px; }
+.cond-remove { min-width: 34px; min-height: 34px; }
+.cond-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.cond-foot .btn { min-height: 32px; }
+.filters-actions { flex: 1 1 100%; display: flex; justify-content: flex-end; }
+.filters-actions .btn { min-height: 32px; }
+.pool-name { font-size: 14px; font-weight: 600; color: var(--muted); }
+@media (max-width: 600px) {
+  .filters-bar { padding: 6px 10px; }
+  .filters-body { gap: 10px; padding: 8px 10px 10px; }
+  .filters-body > .filters-field { flex: 1 1 100%; }
+  .filters-body .pool-pick select, .filters-body select[aria-label='NHL team'] { width: 100%; }
+  .cond-row { grid-template-columns: minmax(0, 1fr) 56px auto 34px; justify-content: stretch; }
+  .cond-value input { width: 64px; }
+}
+/* Phones: the statistic takes its own line (beside ✕) so long names like "Time on ice per game" are never clipped; comparison and value go beneath. */
+@media (max-width: 440px) {
+  .cond-row { grid-template-columns: 56px minmax(0, 1fr) 34px; grid-template-areas: 'metric metric remove' 'op value value'; row-gap: 4px; }
+  .cond-row + .cond-row { margin-top: 4px; }
+  .cond-metric { grid-area: metric; }
+  .cond-op { grid-area: op; }
+  .cond-value { grid-area: value; }
+  .cond-remove { grid-area: remove; }
+}
+
+/* Matchup Planner header and team switch (2026-12-21): New Matchup sits at the far right of the title row; the My Team / Opponent shading wraps its own buttons. */
+.mp-side { align-self: flex-start; justify-self: start; width: fit-content; max-width: 100%; }
+.tl-top-head .mp-new { margin-left: auto; }
+.mp-results .tl-top-head { flex-wrap: nowrap; } /* its longer title: on a very narrow screen or with a wide font the title wraps, never the button (PP-004) */
+.mp-results .tl-top-head h2 { min-width: 0; }
+.mp-results .mp-new { white-space: nowrap; }
+.mp-choice-actions { display: flex; flex-wrap: nowrap; gap: 10px; }
+.mp-choice-actions .btn { flex: 1 1 0; min-width: 0; min-height: 40px; background: var(--surface); border-color: color-mix(in srgb, var(--text) 35%, var(--border)); color: var(--text); font-weight: 600; } /* equal, neutral outlined choices side by side; the blue fill is for primary actions */
+.mp-choice-actions .btn:hover, .mp-choice-actions .btn[aria-pressed='true'] { background: var(--surface-2); }
+.mp-choice .mp-saved { margin-top: 12px; }
+
+/* First-game reminder (2026-12-22): on the brand's header row, right-aligned, subtle. On phones the label and the time stack in two short lines so the row stays one line beside the brand. */
+.topbar > .topbar-inner { display: flex; align-items: center; column-gap: 12px; }
+.first-game { margin-left: auto; flex: 0 1 auto; min-width: 0; font-size: 13px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.first-game .fg-time { font-weight: 600; color: var(--text); }
+@media (max-width: 600px) {
+  .topbar > .topbar-inner { flex-wrap: nowrap; padding-bottom: 6px; }
+  .first-game { display: flex; flex-direction: column; align-items: flex-end; font-size: 11px; line-height: 1.2; }
+  .first-game .fg-sep { display: none; }
+  .first-game .fg-time { font-size: 13px; }
+}
+/* Phones (2026-12-22): the six product areas share the full row width and fit without scrolling, so Settings is never clipped; the labels keep their two-line wrap, a little smaller as the screen narrows (12px up to 430px, 11px up to 380px). */
+@media (max-width: 430px) {
+  .tabbar .area-row { gap: 0; }
+  .areas { flex: 1 1 auto; justify-content: space-between; }
+  .area { padding: 6px 2px; font-size: 12px; }
+}
+@media (max-width: 380px) {
+  .area { font-size: 11px; }
+}
+/* Matchup Planner opponent name (2026-12-22): compact field under the two choices; the team switcher shows the name, ellipsised on narrow screens. */
+.mp-choice .mp-opp-name { display: grid; gap: 4px; margin-top: 12px; }
+.mp-side button { min-width: 0; }
+.mp-side button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Saved Matchup scenarios (2026-12-18): one quiet line under the stage navigation; the save form and the saved list open beneath it. */
+.mp-sc { display: grid; gap: 6px; min-width: 0; }
+.mp-sc-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; padding: 6px 8px 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); min-width: 0; }
+.mp-sc-now { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; min-width: 0; flex: 1 1 180px; font-size: 14px; }
+.mp-sc-label { flex: none; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.mp-sc-name { min-width: 0; overflow-wrap: anywhere; }
+.mp-sc-state { flex: none; font-size: 12px; font-weight: 600; color: var(--good); }
+.mp-sc-state.changed { color: var(--warn); }
+.mp-sc-actions { display: flex; gap: 6px; flex: none; }
+.mp-sc-actions .btn { min-height: 32px; }
+/* Only as wide as its label and dropdown, on the surface of the bar above it. The dropdown is .ipa-rate; its width holds the longest option, so it does not move when the choice changes. */
+.mp-sc-sort { display: flex; align-items: center; gap: 8px; justify-self: start; padding: 4px 4px 4px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); font-size: 14px; }
+.mp-sc-sort .ipa-rate { width: 124px; color: var(--text); }
+.mp-sc-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.mp-sc-item { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mp-sc-open { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; row-gap: 1px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.mp-sc-open:hover { border-color: var(--accent); }
+.mp-sc-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mp-sc-item.current .mp-sc-open { border-color: var(--accent); }
+.mp-sc-item-name { font-size: 15px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mp-sc-tag { grid-area: 1 / 2 / 3; align-self: center; padding: 0 6px; border-radius: 999px; background: var(--surface-2); color: var(--accent); font-size: 11px; font-weight: 700; }
+.mp-sc-meta { grid-column: 1; font-size: 12px; color: var(--muted); min-width: 0; }
+.mp-sc-meta > span { white-space: nowrap; }
+@media (max-width: 480px) { .mp-sc-meta { grid-column: 1 / -1; } .mp-sc-tag { grid-area: 1 / 2; } } /* phones: the tag in the corner, so the two dates keep one line */
+.mp-sc-item .mp-sc-form { flex: 1 1 auto; }
+.mp-sc-problem { flex: 1 1 100%; color: var(--bad); }
+.mp-sc-form { flex-wrap: wrap; }
+
+/* Settings → custom health status reset preview */
+.hs-list { list-style: none; margin: 8px 0; padding: 0; max-height: 240px; overflow-y: auto; border: 1px solid var(--border, #d0d7de); border-radius: 8px; }
+.hs-row { display: grid; gap: 2px; padding: 6px 10px; border-bottom: 1px solid var(--border, #d0d7de); min-width: 0; }
+.hs-row:last-child { border-bottom: 0; }
+.hs-name { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+/* Custom and Reported are one pair: same size, weight and colour for labels and for values (the user is comparing two statuses). */
+.hs-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; font-size: 13px; color: var(--text); min-width: 0; }
+.hs-field { min-width: 0; overflow-wrap: anywhere; }
+.hs-label, .hs-value { font-weight: 400; color: inherit; }
+.hs-sep { color: var(--text); }
+
+/* Position multi-select (2026-12-22): a little more space between the buttons and a visible edge on each, so every one is a comfortable, separate target; the row stays compact. */
+.evaluator .segmented.pos-seg { gap: 6px; padding: 3px; }
+.evaluator .segmented.pos-seg button { min-width: 40px; min-height: 36px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.evaluator .segmented.pos-seg button[aria-pressed='true'] { border-color: var(--text); }
+@media (max-width: 600px) { .evaluator .segmented.pos-seg button { min-width: 38px; min-height: 40px; padding: 4px 8px; } }
+/* Roster limit warnings, directly above the player list (2026-12-22). */
+.roster-limit { margin: 10px 12px; }

@@ -41,32 +41,32 @@ export interface StatDefinition {
 
 /** Every V1 statistic and its documented treatment (spec §3.4). */
 export const STAT_DEFINITIONS: readonly StatDefinition[] = [
-  { key: 'gamesPlayed', label: 'Games played', treatment: 'unchanged', unit: 'count', nullable: false },
+  { key: 'gamesPlayed', label: 'Games Played', treatment: 'unchanged', unit: 'count', nullable: false },
   { key: 'goals', label: 'Goals', treatment: 'scaled', unit: 'count', nullable: false },
   { key: 'assists', label: 'Assists', treatment: 'scaled', unit: 'count', nullable: false },
   { key: 'points', label: 'Points', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'plusMinus', label: 'Plus/minus', treatment: 'unchanged', unit: 'count', nullable: false },
-  { key: 'penaltyMinutes', label: 'Penalty minutes', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'ppPoints', label: 'Power-play points', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'shPoints', label: 'Short-handed points', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'shots', label: 'Shots on goal', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'shootingPct', label: 'Shooting percentage', treatment: 'unchanged', unit: 'fraction', nullable: true },
+  { key: 'plusMinus', label: 'Plus/Minus', treatment: 'unchanged', unit: 'count', nullable: false },
+  { key: 'penaltyMinutes', label: 'Penalty Minutes', treatment: 'scaled', unit: 'count', nullable: false },
+  { key: 'ppPoints', label: 'Power-Play Points', treatment: 'scaled', unit: 'count', nullable: false },
+  { key: 'shPoints', label: 'Short-Handed Points', treatment: 'scaled', unit: 'count', nullable: false },
+  { key: 'shots', label: 'Shots on Goal', treatment: 'scaled', unit: 'count', nullable: false },
+  { key: 'shootingPct', label: 'Shooting Percentage', treatment: 'unchanged', unit: 'fraction', nullable: true },
   { key: 'hits', label: 'Hits', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'blockedShots', label: 'Blocked shots', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'faceoffWins', label: 'Faceoff wins', treatment: 'scaled', unit: 'count', nullable: false },
-  { key: 'faceoffWinPct', label: 'Faceoff percentage', treatment: 'unchanged', unit: 'fraction', nullable: true },
-  { key: 'toiPerGame', label: 'Time on ice per game', treatment: 'unchanged', unit: 'seconds', nullable: false },
-  { key: 'ppGoals', label: 'Power-play goals', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'ppAssists', label: 'Power-play assists', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'shGoals', label: 'Short-handed goals', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'shAssists', label: 'Short-handed assists', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'stGoals', label: 'Special teams goals', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'stAssists', label: 'Special teams assists', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'stPoints', label: 'Special teams points', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'gameWinningGoals', label: 'Game-winning goals', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'hatTricks', label: 'Hat tricks', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'defPoints', label: 'Defensemen points', treatment: 'scaled', unit: 'count', nullable: true },
-  { key: 'faceoffLosses', label: 'Faceoffs lost', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'blockedShots', label: 'Blocked Shots', treatment: 'scaled', unit: 'count', nullable: false },
+  { key: 'faceoffWins', label: 'Faceoff Wins', treatment: 'scaled', unit: 'count', nullable: false },
+  { key: 'faceoffWinPct', label: 'Faceoff Percentage', treatment: 'unchanged', unit: 'fraction', nullable: true },
+  { key: 'toiPerGame', label: 'Average Time on Ice', treatment: 'unchanged', unit: 'seconds', nullable: false },
+  { key: 'ppGoals', label: 'Power-Play Goals', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'ppAssists', label: 'Power-Play Assists', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'shGoals', label: 'Short-Handed Goals', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'shAssists', label: 'Short-Handed Assists', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'stGoals', label: 'Special Teams Goals', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'stAssists', label: 'Special Teams Assists', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'stPoints', label: 'Special Teams Points', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'gameWinningGoals', label: 'Game-Winning Goals', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'hatTricks', label: 'Hat Tricks', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'defPoints', label: 'Defensemen Points', treatment: 'scaled', unit: 'count', nullable: true },
+  { key: 'faceoffLosses', label: 'Faceoffs Lost', treatment: 'scaled', unit: 'count', nullable: true },
 ];
 
 const SCALED = new Set<StatKey>([...SCALED_STATS, ...CATEGORY_STATS]);
@@ -334,15 +334,6 @@ export function evaluateSubject(subject: Subject, benchmark: Benchmark): Evaluat
     adjusted[key] = benchmark.basis === 'full-season' ? v : adjustedValue(v, s.gamesPlayed, benchmark.gamesPlayed)!;
   }
   return { ...subject, adjusted };
-}
-
-/**
- * My Players filters (2026-11-30), the same two as Player Rankings: NHL position and Min GP. A row without stats (no games
- * yet, not linked to an NHL player) counts as 0 games: it shows at Min GP 0 (the My Players default, so the whole roster
- * shows) and drops out once Min GP is raised; it can't match a position. Display only: nothing is recalculated.
- */
-export function filterSubjects<T extends { stats?: SkaterStatLine }>(rows: readonly T[], position: 'all' | SkaterPositionCode, minGamesPlayed: number): T[] {
-  return rows.filter((r) => (position === 'all' || r.stats?.position === position) && (r.stats?.gamesPlayed ?? 0) >= minGamesPlayed);
 }
 
 export interface EvaluationInput {

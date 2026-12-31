@@ -1,3 +1,5 @@
+import { easternToday } from './dates.ts';
+import { isOutStatus } from './injury.ts';
 import type { LineupPlayer } from './optimizer.ts';
 import type { LeagueConfig, Player, Position, RosterEntry } from './types.ts';
 
@@ -44,7 +46,7 @@ export function describeIssue(issue: RosterIssue): string {
     case 'over-ir':
       return `${issue.count} players on IR; the league allows ${issue.limit}.`;
     case 'unknown-player':
-      return `A rostered player (${issue.playerId}) is missing from the current player data.`;
+      return 'A player on your roster couldn’t be found in the current player data.';
     case 'no-positions':
       return `${issue.name} has no eligible positions.`;
   }
@@ -84,7 +86,37 @@ export function toLineupPlayers(entries: readonly RosterEntry[], players: Readon
   for (const e of entries) {
     const p = players.get(e.playerId);
     if (!p) continue;
-    out.push({ id: p.id, name: p.name, ...(p.nhlId !== undefined ? { nhlId: p.nhlId } : {}), team: p.team, stints: p.stints, positions: effectivePositions(e, p), onIr: e.onIr, ...(e.preferred ? { preferred: true } : {}) });
+    out.push({ id: p.id, name: p.name, ...(p.nhlId !== undefined ? { nhlId: p.nhlId } : {}), team: p.team, stints: p.stints, positions: effectivePositions(e, p), onIr: e.onIr, ...(isOutStatus(p.injuryStatus) ? { outFrom: easternToday() } : {}), ...(e.preferred ? { preferred: true } : {}) });
   }
   return out;
+}
+
+/**
+ * Active-roster capacity of a proposed trade (2026-12-16). A trade must fit on the REGULAR roster to be completed: incoming players always arrive active (never on IR, injured or not), so an open IR
+ * slot gives no room, and a dropped IR player frees an IR slot but no active spot. The whole transaction is checked: the active players after all drops and adds against the roster limit.
+ * A roster already over its limit may make a trade that does not add to its active count (it keeps the notice it already had); only a trade that raises the active count past the limit is refused.
+ */
+export interface TradeCapacity {
+  /** Active (non-IR) players now and after the whole trade, and the limit. */
+  before: number;
+  after: number;
+  limit: number;
+  /** How many more active players the trade would need room for (0: it fits). */
+  over: number;
+}
+export function tradeCapacity(current: readonly RosterEntry[], proposed: readonly RosterEntry[], league: Pick<LeagueConfig, 'rosterSize'>): TradeCapacity {
+  const before = current.filter((e) => !e.onIr).length;
+  const after = proposed.filter((e) => !e.onIr).length;
+  const limit = league.rosterSize;
+  const over = Number.isFinite(limit) && after > limit && after > before ? Math.min(after - limit, after - before) : 0;
+  return { before, after, limit, over };
+}
+
+/**
+ * What to do when the trade does not fit (owner wording 2026-12-24). The number is the roster moves that would make it fit: everything over the limit after the trade.
+ * That equals `over` unless the roster was already over its limit, where moving only `over` players would leave the trade refused.
+ */
+export function describeTradeCapacity(c: TradeCapacity): string {
+  const n = c.after - c.limit;
+  return `Drop or move ${n === 1 ? 'a player' : `${n} players`} to IR to complete this trade.`;
 }
