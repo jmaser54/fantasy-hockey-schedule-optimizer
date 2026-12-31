@@ -2,9 +2,10 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { formatShort, weekday } from '../domain/dates.ts';
 import { isLightNight, rankTeams } from '../domain/rankings.ts';
 import { opponent } from '../domain/schedule.ts';
-import { gridCell, matchupsOn, nextSort, toggleNight, rosterPlayersByTeam, sortTeamRows, type RosteredPlayer, type SortState, type TeamRow } from '../domain/teamSchedules.ts';
+import { gridCell, matchupsOn, nextSort, toggleNight, rosterPlayersByTeam, rosteredDetail, sortTeamRows, type RosteredPlayer, type SortState, type TeamRow } from '../domain/teamSchedules.ts';
 import type { ISODate, TeamId } from '../domain/types.ts';
 import { useApp, type Window } from './context.ts';
+import { CUSTOM_TOTAL_ID, FULL_PLAYOFFS_ID } from './periodModes.ts';
 import { StickyHeadTable } from './StickyHead.tsx';
 import { sortHeadKeys } from './common.tsx';
 import { PlayerName } from './PlayerCard.tsx';
@@ -66,27 +67,22 @@ interface Column {
 }
 
 function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
-  const { data, playoffWindows, selected, state } = useApp();
+  const { data, playoffWindows, windows, selected } = useApp();
   const teamIds = useMemo(() => data.teams.map((t) => t.id), [data.teams]);
   const gamesIn = useGamesInWindow();
   const byTeam = useRosterByTeam();
   const [expanded, setExpanded] = useState<{ team: TeamId; kind: 'games' | 'players' } | null>(null);
-  const isAll = selected.id === 'all';
-  const rounds = playoffWindows.filter((w) => w.id !== 'all');
-  const allWindow = playoffWindows.find((w) => w.id === 'all');
-
-  // Columns follow the selected range. "Full playoffs" shows its rounds as a breakdown of the same
-  // dates; a single round or custom range shows its own games, plus a labeled all-rounds summary.
-  const gameCols: Column[] = isAll
+  // "Full Playoffs" and the Custom "Total" show the periods they combine as a breakdown of the same dates (rounds, or every custom period in creation order), then Total. A single round, a single
+  // custom period or a week shows only its own games. The Total counts a date shared by overlapping periods once (its dates are the union; see `customWindows` in App.tsx).
+  const parts: Window[] | null =
+    selected.id === FULL_PLAYOFFS_ID ? playoffWindows.filter((w) => w.id !== FULL_PLAYOFFS_ID) : selected.id === CUSTOM_TOTAL_ID ? windows.filter((w) => w.id !== CUSTOM_TOTAL_ID) : null;
+  const gameCols: Column[] = parts
     ? [
-        ...rounds.map((r) => ({ key: `round:${r.id}`, label: r.name, title: `${formatShort(r.start)} – ${formatShort(r.end)}` })),
+        ...parts.map((r) => ({ key: `round:${r.id}`, label: r.name, title: `${formatShort(r.start)} – ${formatShort(r.end)}` })),
         { key: 'games', label: 'Total', title: `All games in ${selected.name}` },
       ]
     : [{ key: 'games', label: 'Games', title: `Games in ${selected.name} (${formatShort(selected.start)} – ${formatShort(selected.end)})` }];
-  // Next Week is about the week ahead: no Full Playoffs context column there.
-  const summaryCol: Column | null =
-    !isAll && selected.id !== 'week' && selected.id !== 'thisWeek' && allWindow ? { key: 'summary', label: 'Full Playoffs', title: 'All rounds combined, for context. Not limited to the selected range.' } : null;
-  const numericKeys = [...gameCols.map((c) => c.key), 'light', ...(summaryCol ? ['summary'] : []), 'mine'];
+  const numericKeys = [...gameCols.map((c) => c.key), 'light', 'mine'];
 
   const defaultSort: SortState = { key: 'games', dir: 'desc' };
   const [sort, setSort] = useState<SortState>(defaultSort);
@@ -94,8 +90,9 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
   const activeSort = sort.key === 'team' || numericKeys.includes(sort.key) ? sort : defaultSort;
 
   const light = useMemo(
-    () => rankTeams(data.schedule, teamIds, isAll ? state.periods : [{ start: selected.start, end: selected.end }]),
-    [data.schedule, teamIds, selected, isAll, state.periods],
+    () => rankTeams(data.schedule, teamIds, parts ? parts.map((w) => ({ start: w.start, end: w.end })) : [{ start: selected.start, end: selected.end }]),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data.schedule, teamIds, selected, windows, playoffWindows],
   );
   const lightBy = new Map(light.map((r) => [r.team, r.lightNight]));
 
@@ -105,8 +102,7 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
       light: lightBy.get(team) ?? 0,
       mine: byTeam.get(team)?.length ?? 0,
     };
-    if (isAll) for (const r of rounds) values[`round:${r.id}`] = gamesIn(team, r);
-    if (summaryCol && allWindow) values.summary = gamesIn(team, allWindow);
+    if (parts) for (const r of parts) values[`round:${r.id}`] = gamesIn(team, r);
     return { team, values };
   });
   const sorted = sortTeamRows(rows, activeSort, ['games', 'light']);
@@ -116,7 +112,7 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
     return (
       <th
         className={`sortable ${key === 'team' ? '' : 'n'} ${extra} ${isActive ? 'active' : ''}`}
-        title={`${title}. Click to sort${isActive ? '; click again to reverse' : ''}.`}
+        title={`${title ? `${title}. ` : ''}Click to sort${isActive ? '; click again to reverse' : ''}.`}
         aria-sort={isActive ? (activeSort.dir === 'desc' ? 'descending' : 'ascending') : 'none'}
         onClick={() => setSort(nextSort(activeSort, key))} {...sortHeadKeys}
       >
@@ -131,7 +127,7 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
   );
   const toggle = (team: TeamId, kind: 'games' | 'players') =>
     setExpanded(expanded?.team === team && expanded.kind === kind ? null : { team, kind });
-  const colCount = 2 + gameCols.length + 1 + (summaryCol ? 1 : 0) + 1;
+  const colCount = 2 + gameCols.length + 1 + 1;
 
   return (
     <>
@@ -147,12 +143,11 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
           head={
               <tr>
                 <th className="n rk">#</th>
-                {sortTh('team', 'Team', 'Team name', 'sticky')}
+                {sortTh('team', 'Team', '', 'sticky')}
                 {gameCols.map((c) => (
-                  <Fragment key={c.key}>{sortTh(c.key, c.label, c.title, '', c.key.startsWith('round:'))}</Fragment>
+                  <Fragment key={c.key}>{sortTh(c.key, c.label, c.title, c.key.startsWith('round:') ? 'ctr' : '', c.key.startsWith('round:'))}</Fragment>
                 ))}
-                {sortTh('light', 'Light-Night Games', `Games on nights with 8 or fewer NHL games, in ${selected.name}. Those games compete with fewer of your other players for lineup spots`, '', true)}
-                {summaryCol && sortTh(summaryCol.key, summaryCol.label, summaryCol.title, 'summary-col')}
+                {sortTh('light', 'Light-Night Games', `Games on nights with 8 or fewer NHL games, in ${selected.name}. Those games compete with fewer of your other players for lineup spots`, 'ctr', true)}
                 {sortTh('mine', 'Your Players', 'Players on your roster from this team. Click a count to see them')}
               </tr>
           }
@@ -191,12 +186,11 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
                         </div>
                       </td>
                       {gameCols.map((c) => (
-                        <td key={c.key} className={`n ${c.key === 'games' ? 'col-selected' : ''}`}>
+                        <td key={c.key} className={`n ${c.key.startsWith('round:') ? 'ctr' : ''} ${c.key === 'games' ? 'col-selected' : ''}`}>
                           {r.values[c.key]}
                         </td>
                       ))}
-                      <td className="n">{r.values.light}</td>
-                      {summaryCol && <td className="n summary-col">{r.values.summary}</td>}
+                      <td className="n ctr">{r.values.light}</td>
                       <td className="n">
                         <MinePill team={r.team} count={players.length} open={expanded?.team === r.team && expanded.kind === 'players'} onToggle={() => toggle(r.team, 'players')} />
                       </td>
@@ -217,7 +211,7 @@ function TeamRankings({ onGoRoster }: { onGoRoster: () => void }) {
   );
 }
 
-/** Invitation to My Team › My Roster before a roster exists; nothing once it has players (that tab shows the count). */
+/** Invitation to Teams › My Team before a roster exists; nothing once it has players (that tab shows the count). */
 function RosterPill({ onGoRoster }: { onGoRoster: () => void }) {
   const { state } = useApp();
   if (state.roster.length > 0) return null;
@@ -346,7 +340,7 @@ function TeamGames({ team }: { team: string }) {
 function MinePill({ team, count, open, onToggle }: { team: TeamId; count: number; open: boolean; onToggle: () => void }) {
   if (count === 0)
     return (
-      <span className="muted" title="None of your players">
+      <span className="muted">
         –
       </span>
     );
@@ -374,7 +368,7 @@ function TeamPlayers({ team, players }: { team: TeamId; players: RosteredPlayer[
         <span key={p.id} onClick={(e) => e.stopPropagation()}>
           {i > 0 && ', '}
           <PlayerName nhlId={p.nhlId} name={p.name} />
-          {` (${p.positions.join(', ')}${p.onIr ? ' [IR]' : ''})`}
+          {` ${rosteredDetail(p)}`}
         </span>
       ))}
     </div>
@@ -437,7 +431,7 @@ function ScheduleGrid() {
                 NHL Games
               </th>
               {selected.dates.map((d, i) => (
-                <th key={d} className={weekday(d) === 'Mon' && i > 0 ? 'wk' : ''} title={`${weekday(d)} ${formatShort(d)} · ${data.schedule.gamesOn(d).length} NHL games`}>
+                <th key={d} className={weekday(d) === 'Mon' && i > 0 ? 'wk' : ''}>
                   {data.schedule.gamesOn(d).length}
                 </th>
               ))}

@@ -1,8 +1,15 @@
-import { useMemo, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { buildPlayerIndex, searchPlayers } from '../domain/rosterImport.ts';
+import { correctFirstText } from '../domain/rosterResolve.ts';
 import { describeIssue, type RosterIssue } from '../domain/roster.ts';
 import { POSITIONS, POSITION_LABELS, type Player, type Position } from '../domain/types.ts';
 import { useApp } from './context.ts';
+
+/** Keeps the technical reason for a failed load (URL, HTTP status, validation text) out of the page and in the developer console, where support can still find it. Renders nothing. */
+export function LoadDiagnostic({ what, message }: { what: string; message: string }) {
+  useEffect(() => { console.warn(`[Playoff Planner] ${what} could not be loaded: ${message}`); }, [what, message]);
+  return null;
+}
 
 export function PosBadges({ positions }: { positions: readonly Position[] }) {
   return (
@@ -35,6 +42,51 @@ export function PosToggles({ value, onChange, options = POSITIONS, disabled }: {
   );
 }
 
+/**
+ * A roster player's positions as one compact control: a button showing the positions with a chevron, opening a small panel with the same five multi-select toggles (`PosToggles`), the
+ * source of the eligibility, and Reset when the user changed it. The change itself (`positionsOverride`) is made by the caller, exactly as with the always-visible toggles it replaces.
+ */
+export function PosMenu({ name, value, source, overridden, dataPositions, onChange, onReset }: { name: string; value: readonly Position[]; source: 'espn' | 'nhl' | 'user'; overridden: boolean; dataPositions: readonly Position[]; onChange: (v: Position[]) => void; onReset: () => void }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: MouseEvent | TouchEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    const key = (e: globalThis.KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', down);
+    document.addEventListener('touchstart', down);
+    document.addEventListener('keydown', key);
+    return () => {
+      document.removeEventListener('mousedown', down);
+      document.removeEventListener('touchstart', down);
+      document.removeEventListener('keydown', key);
+    };
+  }, [open]);
+  const text = value.length ? value.join('/') : 'Pos';
+  const sourceText = overridden ? 'Set by you' : source === 'nhl' ? 'NHL listed position (no ESPN eligibility found)' : source === 'user' ? 'Entered by you' : 'ESPN eligibility';
+  return (
+    <span className="pos-menu" ref={ref}>
+      <button type="button" className={`pos-menu-btn${overridden ? ' overridden' : ''}`} aria-haspopup="true" aria-expanded={open} aria-label={`${name} positions: ${text}`} title={sourceText} onClick={() => setOpen((o) => !o)}>
+        {text}
+        <span aria-hidden="true" className="pos-chev">▾</span>
+      </button>
+      {open && (
+        <div className="pos-pop" role="group" aria-label={`${name} positions`}>
+          <PosToggles value={value} onChange={onChange} />
+          <div className="pos-pop-foot small muted">
+            <span>{sourceText}</span>
+            {overridden && (
+              <button type="button" className="btn ghost small" onClick={onReset} title={`Data: ${dataPositions.join('/')}`}>
+                reset
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
 export function usePlayerIndex() {
   const { data, state } = useApp();
   return useMemo(() => buildPlayerIndex([...data.players, ...state.customPlayers]), [data.players, state.customPlayers]);
@@ -46,6 +98,8 @@ export function PlayerSearch(props: {
   exclude?: ReadonlySet<string>;
   placeholder?: string;
   autoFocus?: boolean;
+  /** The rest of "<name> is already …" for a player the screen already has; names the place that is true there (default: the user's roster). */
+  alreadyIn?: string;
 }) {
   const index = usePlayerIndex();
   const { teams } = useApp();
@@ -98,7 +152,7 @@ export function PlayerSearch(props: {
             </li>
           ))}
           {already.map((p) => (
-            <li key={`already-${p.id}`} className="muted already-added">{p.name} is already on your roster or in this trade</li>
+            <li key={`already-${p.id}`} className="muted already-added">{p.name} is already {props.alreadyIn ?? 'on your roster.'}</li>
           ))}
         </ul>
       )}
@@ -107,7 +161,7 @@ export function PlayerSearch(props: {
 }
 
 export function Delta({ value }: { value: number }) {
-  if (value === 0) return <span className="muted">+0</span>;
+  if (value === 0) return <span className="impact-even">0</span>; // exactly no change: unsigned and neutral, never "+0"
   return <span className={value > 0 ? 'delta-pos' : 'delta-neg'}>{value > 0 ? `+${value}` : `−${-value}`}</span>;
 }
 
@@ -144,17 +198,21 @@ export const sortHeadKeys = {
  */
 export function RosterMismatchNotice({ issues, onRoster, onSettings }: { issues: readonly RosterIssue[]; onRoster: () => void; onSettings: () => void }) {
   if (issues.length === 0) return null;
+  // Over a league limit (2026-12-22): the page is blocked until the roster is corrected. The warning itself is above the player list on My Team, so it is not repeated here.
+  const other = issues.filter((i) => i.kind !== 'over-roster' && i.kind !== 'over-ir');
   return (
     <div className="notice roster-mismatch">
-      <b>Roster doesn’t fit your league settings</b>
-      <ul>
-        {issues.map((i, k) => (
-          <li key={k}>{describeIssue(i)}</li>
-        ))}
-      </ul>
+      <b>{other.length < issues.length ? correctFirstText(['My Team']) : 'Roster doesn’t fit your league settings'}</b>
+      {other.length > 0 && (
+        <ul>
+          {other.map((i, k) => (
+            <li key={k}>{describeIssue(i)}</li>
+          ))}
+        </ul>
+      )}
       <div className="notice-actions">
         <button type="button" className="btn small" onClick={onRoster}>
-          My Roster
+          My Team
         </button>
         <button type="button" className="btn small" onClick={onSettings}>
           League Settings

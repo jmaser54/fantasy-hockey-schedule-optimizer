@@ -1,15 +1,22 @@
-import { PlayerName } from './PlayerCard.tsx';
+import { InjuryBadge, PlayerName } from './PlayerCard.tsx';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { irEligible } from '../domain/injury.ts';
 import { createPortal } from 'react-dom';
-import { formatRange } from '../domain/dates.ts';
-import { playerGames } from '../domain/schedule.ts';
+import { CARD_ACTION_LABEL, requestFor, type CardAction } from '../domain/cardActions.ts';
+import { easternToday } from '../domain/dates.ts';
+import type { TransactionPlan } from '../domain/rosterTransactions.ts';
 import { extractRosterNames, type MatchResult } from '../domain/rosterImport.ts';
 import { describeIssue, effectivePositions, validateRoster } from '../domain/roster.ts';
 import type { Player, Position, RosterEntry } from '../domain/types.ts';
 import { useApp } from './context.ts';
-import { PlayerSearch, PosToggles, PreferredToggle, usePlayerIndex } from './common.tsx';
-import { ROSTER_RATER_COLUMNS } from './evaluatorFormat.ts';
-import { formatRating, formatRostered, raterNotes, usePlayerRater } from './usePlayerRater.ts';
+import { refusedOnlyForFullRoster } from '../domain/guidedAdd.ts';
+import { useGuidedAdd, useIrSwap } from './guidedAddContext.ts';
+import { IR_FULL_MESSAGE, irSwapRequest, refusedOnlyForFullIr } from '../domain/irSwap.ts';
+import { ActionConfirm } from './ActionConfirm.tsx';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
+import { limitWarnings, overLimit } from '../domain/rosterResolve.ts';
+import { LOOK } from './CardActions.tsx';
+import { PlayerSearch, PosMenu, PosToggles, PreferredToggle, usePlayerIndex } from './common.tsx';
 
 interface ReviewLine {
   raw: string;
@@ -24,6 +31,8 @@ interface ReviewLine {
 interface ImportOutcome {
   added: number;
   alreadyOnRoster: number;
+  /** Recognized players who are on another team's roster (an Opponent Team's import); they are never added. */
+  onOtherTeam: number;
   review: ReviewLine[];
   unrecognized: string[];
   ignored: number;
@@ -31,23 +40,39 @@ interface ImportOutcome {
 
 type InputMode = 'paste' | 'image' | 'search';
 const INPUT_MODES: { id: InputMode; label: string }[] = [
-  { id: 'paste', label: 'Paste Roster' },
-  { id: 'image', label: 'Upload Image' },
   { id: 'search', label: 'Search Players' },
+  { id: 'image', label: 'Upload Image' },
+  { id: 'paste', label: 'Paste Roster' },
 ];
 
-export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
-  const { state, dispatch, resolve, toast } = useApp();
-  const [mode, setMode] = useState<InputMode>('paste');
+/** `onGoLineup` is optional: the Matchup Planner's opponent roster has no lineup page to go to (no button then). */
+export function RosterView({ onGoLineup }: { onGoLineup?: () => void }) {
+  const { state, dispatch, resolve, toast, team, transact } = useApp();
+  const guided = useGuidedAdd();
+  const owner = team?.labels?.owner ?? 'your';
+  const [mode, setMode] = useState<InputMode>(team?.entryMode ?? 'search');
   const [outcome, setOutcome] = useState<ImportOutcome | null>(null);
+  const [askSync, setAskSync] = useState(false);
+  const sync = team?.sync;
   // Entry tools (2026-11-26): always shown while the roster is empty; once it has players they fold into one
   // "Add Players" button, and reopen until Done or a paste/screenshot import that fully succeeds.
-  const [entryOpen, setEntryOpen] = useState(() => state.roster.length === 0);
+  // The Matchup Planner's working rosters (2026-12-21) always open with the tools folded, empty or not: the search and add controls appear only after Add Players is pressed.
+  const folded = !!team && !team.persistent;
+  const [entryOpen, setEntryOpen] = useState(() => !folded && state.roster.length === 0);
   useEffect(() => {
-    if (state.roster.length === 0) setEntryOpen(true);
-  }, [state.roster.length]);
-  const showEntry = entryOpen || state.roster.length === 0;
+    if (!folded && state.roster.length === 0) setEntryOpen(true);
+  }, [state.roster.length, folded]);
+  // An import that leaves the roster over the league's limit keeps the tools open: they cannot be folded away while it is being resolved.
+  // (2026-12-21) The import keeps every recognized player on the ordinary roster and marks it "being resolved" (`resolveImport`, saved with the state;
+  // the team scope routes the action to the open Opponent Team). The ordinary Drop / Move to IR controls resolve it; until then the user cannot leave (App, Teams) and nothing here says "Done".
+  const unresolved = !!state.resolveImport && overLimit(state.roster, state.league);
+  const resolveFlag = (value: boolean) => dispatch({ type: 'setResolveImport', value });
+  useEffect(() => {
+    if (state.resolveImport && !overLimit(state.roster, state.league)) resolveFlag(false); // resolved: the flag is cleared (a stale flag is also ignored everywhere)
+  }, [state.resolveImport, state.roster, state.league]); // eslint-disable-line react-hooks/exhaustive-deps
+  const showEntry = entryOpen || (!folded && state.roster.length === 0) || unresolved;
   const closeEntry = () => {
+    if (unresolved) return;
     setEntryOpen(false);
     setOutcome(null);
   };
@@ -64,12 +89,40 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
     }
     return m;
   }, [state.roster, resolve]);
-  const issues = validateRoster(state.roster, playersMap, state.league);
+  // The limit warnings are above the player list (`RosterTable`); this notice keeps the per-player data issues.
+  const issues = validateRoster(state.roster, playersMap, state.league).filter((i) => i.kind !== 'over-roster' && i.kind !== 'over-ir');
 
+  const persistent = !!team?.persistent;
+  /**
+   * Several incoming players (paste, screenshot, review choices): every one is added to the ordinary roster, never silently dropped. On My Team they are the import baseline (`addPlayers`, no dated events,
+   * as imports always were); on a persistent Opponent Team one planner transaction without the hard limit (warnings only, like the other unplanned imports); in the Matchup Planner's pool as before. When the
+   * roster is left over the league's limit it is marked as being resolved (see `unresolved`).
+   */
+  const addImported = (ids: string[]): { added: number } => {
+    const fresh = [...new Set(ids)].filter((id) => !onRoster.has(id));
+    if (!fresh.length) return { added: 0 };
+    if (persistent) {
+      const plan = transact({ type: 'apply', ops: fresh.map((playerId) => ({ kind: 'add' as const, playerId, date: easternToday() })), enforceLimits: false });
+      if (!plan.valid) return { added: 0 };
+      dispatch({ type: 'rosterTransaction', plan });
+    } else dispatch({ type: 'addPlayers', source: 'import', ids: fresh });
+    // Every roster obeys the league's limit on imports: My Team, persistent Opponent Teams and (2026-12-22) both Matchup Planner working rosters.
+    if (overLimit([...state.roster, ...fresh.map((playerId) => ({ playerId, onIr: false }))], state.league)) resolveFlag(true);
+    return { added: fresh.length };
+  };
   const add = (p: Player) => {
-    if (onRoster.has(p.id)) return toast(`${p.name} is already on your roster`);
-    dispatch({ type: 'addPlayers', ids: [p.id] });
-    toast(`Added ${p.name}`);
+    if (onRoster.has(p.id)) return toast(`${p.name} is already on ${owner} roster`);
+    // An Opponent Team's roster (Batch C): a player another persistent team already has is refused; the rest is a planner transaction like My Team's (2026-12-16).
+    if (team?.persistent) {
+      const other = team.persistent.claimedElsewhere(p.id);
+      if (other) return toast(`${p.name} is already on ${other}`);
+    }
+    // A search addition is a roster transaction (limits enforced); only paste and screenshot imports are warning-only `addPlayers` (on My Team).
+    const plan = transact({ type: 'apply', ops: [{ kind: 'add', playerId: p.id, date: easternToday() }] });
+    // My Team and persistent Opponent Teams: a full roster opens the guided Add with this player instead of a notification. The Matchup Planner's opponent scenario pool keeps its own handling.
+    if ((!team || persistent) && guided && refusedOnlyForFullRoster(plan)) return guided.start(p.id);
+    if (!plan.valid) return toast(plan.errors[0]?.message ?? `${p.name} could not be added`);
+    dispatch({ type: 'rosterTransaction', plan }); // the player is visibly a new row: no toast
   };
 
   /**
@@ -79,22 +132,24 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
    */
   const importText = (text: string): ImportOutcome => {
     const r = extractRosterNames(text, index, teamIds);
-    const fresh = r.matched.filter((p) => !onRoster.has(p.id));
-    if (fresh.length) dispatch({ type: 'addPlayers', ids: fresh.map((p) => p.id) });
+    const elsewhere = r.matched.filter((p) => !onRoster.has(p.id) && !!team?.persistent?.claimedElsewhere(p.id));
+    const fresh = r.matched.filter((p) => !onRoster.has(p.id) && !team?.persistent?.claimedElsewhere(p.id));
+    const fit = addImported(fresh.map((p) => p.id));
+    const addedCount = fit.added;
     // A name whose candidate is already on the roster needs no decision: count it, don't ask.
     const settled = (x: (typeof r.review)[number]) =>
       x.preselect ? onRoster.has(x.preselect) : x.result.status === 'ambiguous' && x.result.candidates.some((c) => onRoster.has(c.id));
     const open = r.review.filter((x) => !settled(x));
     const result: ImportOutcome = {
-      added: fresh.length,
-      alreadyOnRoster: r.matched.length - fresh.length + (r.review.length - open.length),
+      added: addedCount,
+      alreadyOnRoster: r.matched.length - fresh.length - elsewhere.length + (r.review.length - open.length),
+      onOtherTeam: elsewhere.length,
       review: open.map((x) => ({ raw: x.raw, name: x.name, teamHint: x.teamHint, result: x.result, choice: x.preselect ?? null })),
       unrecognized: r.unrecognized,
       ignored: r.ignored,
     };
-    if (fresh.length) toast(`Added ${fresh.length} player${fresh.length === 1 ? '' : 's'}`);
-    // A fully successful import (players added, nothing to review, no unrecognized names) folds the tools away.
-    if (fresh.length > 0 && result.review.length === 0 && result.unrecognized.length === 0) {
+    // A fully successful import (players added, nothing to review, no unrecognized names) folds the tools away, unless the roster now has to be resolved.
+    if (addedCount > 0 && result.review.length === 0 && result.unrecognized.length === 0 && !overLimit([...state.roster, ...fresh.map((p) => ({ playerId: p.id, onIr: false }))], state.league)) {
       closeEntry();
       return result;
     }
@@ -111,17 +166,19 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
         <div className={`panel-head roster-head${showEntry || issues.length > 0 ? '' : ' solo'}`}>
           <h2>Roster</h2>
           {/* No counts or league summary here (owner requests 2026-11-26); the Roster tab shows the player count. */}
-          {(!showEntry || state.roster.length > 0) && (
+          {(!showEntry || state.roster.length > 0 || !!team?.sync) && (
             <div className="roster-actions">
               {!showEntry && (
                 <button className="btn primary" aria-expanded={false} aria-controls="roster-entry" onClick={() => setEntryOpen(true)}>
                   Add Players
                 </button>
               )}
+              {sync && <button type="button" className="btn small ghost roster-sync" onClick={() => (sync.confirm ? setAskSync(true) : sync.run())}>Sync from My Team</button>}
+              {askSync && sync?.confirm && <ConfirmDialog title="Sync from My Team?" message={sync.confirm} actions={[{ label: 'Cancel', run: () => setAskSync(false) }, { label: 'Sync', look: 'primary', run: () => { setAskSync(false); sync.run(); } }]} />}
               <ClearRosterButton />
             </div>
           )}
-          {state.roster.length > 0 && (
+          {state.roster.length > 0 && onGoLineup && (
             <button className="btn small roster-lineup-btn" onClick={onGoLineup}>
               View Lineup →
             </button>
@@ -146,7 +203,7 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
                   </button>
                 ))}
               </div>
-              {state.roster.length > 0 && (
+              {state.roster.length > 0 && !unresolved && (
                 <button type="button" className="entry-collapse" aria-label="Collapse player tools" aria-expanded={true} aria-controls="roster-entry" onClick={closeEntry}>
                   <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
                     <path d="M5.5 15 12 8.5 18.5 15" fill="none" stroke="currentColor" strokeWidth="2.75" strokeLinecap="round" strokeLinejoin="round" />
@@ -156,7 +213,7 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
             </div>
             {mode === 'search' && (
               <div className="add-bar">
-                <PlayerSearch onPick={add} exclude={onRoster} placeholder="Add a player by name…" />
+                <PlayerSearch onPick={add} exclude={onRoster} placeholder="Add a player by name…" alreadyIn={`on ${owner} roster.`} />
               </div>
             )}
             {mode === 'paste' && <PasteBox onImport={importText} />}
@@ -166,16 +223,16 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
                 outcome={outcome}
                 onChange={(review) => setOutcome({ ...outcome, review })}
                 onDone={(ids) => {
-                  if (ids.length) {
-                    dispatch({ type: 'addPlayers', ids });
-                    toast(`Added ${ids.length} player${ids.length === 1 ? '' : 's'}`);
-                  }
+                  const fit = addImported(ids);
+                  // An import that left the roster over the limit is not finished: the summary stays until the roster is resolved.
+                  if (fit.added && overLimit([...state.roster, ...ids.filter((id) => !onRoster.has(id)).map((playerId) => ({ playerId, onIr: false }))], state.league)) return setOutcome({ ...outcome, review: [] });
                   // The import is finished once its review is: with players on the roster, Done here folds the tools
                   // away like the collapse chevron (both mean "finished adding").
                   if (ids.length > 0 || state.roster.length > 0) closeEntry();
                   else setOutcome(null);
                 }}
                 onRoster={onRoster}
+                unresolved={unresolved}
               />
             )}
             </>
@@ -196,8 +253,8 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
 
       {state.roster.length === 0 ? (
         <div className="panel empty">
-          <strong>No Players Yet</strong>
-          Search above, or paste your whole roster from your league site.
+          <strong>No players yet</strong>
+          Search above, paste {owner} roster, or upload a screenshot from {team ? 'the league site' : 'your league site'}.
         </div>
       ) : (
         <RosterTable />
@@ -209,9 +266,10 @@ export function RosterView({ onGoLineup }: { onGoLineup: () => void }) {
 /** No autofocus: focusing on mount made phones zoom or jump when switching modes (owner report, 2026-11-21). */
 function PasteBox({ onImport }: { onImport: (text: string) => ImportOutcome }) {
   const [text, setText] = useState('');
+  const owner = useApp().team?.labels?.owner ?? 'your';
   return (
     <div className="stack" style={{ gap: 8 }}>
-      <p className="paste-hint">Paste your roster page - player names detected automatically</p>
+      <p className="paste-hint">Paste {owner} roster page - player names detected automatically</p>
       <textarea
         className="paste-box"
         value={text}
@@ -225,7 +283,7 @@ function PasteBox({ onImport }: { onImport: (text: string) => ImportOutcome }) {
           disabled={!text.trim()}
           onClick={() => {
             const r = onImport(text);
-            if (r.added || r.alreadyOnRoster || r.review.length) setText('');
+            if (r.added || r.alreadyOnRoster || r.onOtherTeam || r.review.length) setText('');
           }}
         >
           Add Players
@@ -303,7 +361,7 @@ function ImageBox({ onImport }: { onImport: (text: string) => ImportOutcome }) {
         </ul>
       )}
       <div className="row-actions shot-actions">
-        <button className="btn" onClick={() => input.current?.click()} title="Screenshots are read on your device and never uploaded">
+        <button className="btn" onClick={() => input.current?.click()}>
           {shots.length ? 'Add More Screenshots' : 'Choose Screenshots'}
         </button>
         <button
@@ -311,7 +369,7 @@ function ImageBox({ onImport }: { onImport: (text: string) => ImportOutcome }) {
           disabled={!ready.length || reading > 0}
           onClick={() => {
             const r = onImport(ready.map((s) => s.text).join('\n'));
-            if (r.added || r.alreadyOnRoster || r.review.length) setShots([]);
+            if (r.added || r.alreadyOnRoster || r.onOtherTeam || r.review.length) setShots([]);
           }}
         >
           {reading ? `Reading ${reading} screenshot${reading === 1 ? '' : 's'}…` : 'Add Players'}
@@ -335,17 +393,22 @@ function ImportReview(props: {
   onChange: (l: ReviewLine[]) => void;
   onDone: (ids: string[]) => void;
   onRoster: ReadonlySet<string>;
+  /** The import left the roster over the league's limit: it is not finished, so there is no "Done" here until the roster is resolved. */
+  unresolved?: boolean;
 }) {
-  const { teams, dispatch, toast } = useApp();
+  const { teams, dispatch, toast, transact, team } = useApp();
+  const guided = useGuidedAdd();
   const [creating, setCreating] = useState<string | null>(null);
+  const owner = useApp().team?.labels?.owner ?? 'your';
   const lines = props.outcome.review;
   const set = (i: number, choice: string | null) => props.onChange(lines.map((l, k) => (k === i ? { ...l, choice } : l)));
   const chosen = [...new Set(lines.map((l) => l.choice).filter((c): c is string => !!c && !props.onRoster.has(c)))];
   const o = props.outcome;
   const summary = [
     o.added ? `${o.added} added` : '',
-    o.alreadyOnRoster ? `${o.alreadyOnRoster} already on your roster` : '',
-    lines.length ? `${lines.length} need${lines.length === 1 ? 's' : ''} a look` : '',
+    o.alreadyOnRoster ? `${o.alreadyOnRoster} already on ${owner} roster` : '',
+    o.onOtherTeam ? `${o.onOtherTeam} ${o.onOtherTeam === 1 ? 'player' : 'players'} already on another team’s roster` : '',
+    lines.length ? `${lines.length} to review` : '',
   ].filter(Boolean);
   const createForm = (key: string, name: string, teamHint?: string, onCreated?: (p: Player) => void) =>
     creating === key && (
@@ -358,8 +421,12 @@ function ImportReview(props: {
             dispatch({ type: 'addCustomPlayer', player: p });
             if (onCreated) onCreated(p);
             else {
-              dispatch({ type: 'addPlayers', ids: [p.id] });
-              toast(`Added ${p.name}`);
+              // A single custom player the user just created is one addition: a roster transaction, limits enforced (My Team and persistent Opponent Teams alike).
+              const plan = transact({ type: 'apply', ops: [{ kind: 'add', playerId: p.id, date: easternToday() }] }, [p]);
+              if (plan.valid) {
+                dispatch({ type: 'rosterTransaction', plan });
+              } else if ((!team || team.persistent) && guided && refusedOnlyForFullRoster(plan)) guided.start(p.id); // the player was just stored above, so the guided screen resolves them
+              else toast(plan.errors[0]?.message ?? `${p.name} could not be added`);
             }
             setCreating(null);
           }}
@@ -379,7 +446,7 @@ function ImportReview(props: {
               Add {chosen.length} Player{chosen.length === 1 ? '' : 's'}
             </button>
           </>
-        ) : (
+        ) : props.unresolved ? null : (
           <button className="btn ghost" onClick={() => props.onDone([])}>
             Done
           </button>
@@ -487,135 +554,130 @@ function CustomPlayerForm(props: { initialName: string; initialTeam?: string; te
 }
 
 function RosterTable() {
-  const { state, dispatch, resolve, weekWindow: week, data, teams } = useApp();
-  const rater = usePlayerRater();
+  const { state, dispatch, resolve, teams, team, transact, toast } = useApp();
+  const [pending, setPending] = useState<{ id: string; action: CardAction; plan: TransactionPlan } | null>(null);
+  const mine = !team || !!team.persistent; // the user's own roster and a persistent Opponent Team: planner transactions with confirmation (limits enforced). A scoped scenario pool (the Matchup opponent's) keeps its own scenario-only actions.
+  const showStar = !team?.rosterLocked || !!team.starrable;
+  const teamName = state.teamName || 'Your Team';
   const rows = state.roster.map((e) => ({ e, p: resolve(e.playerId) }));
   const order = (r: { e: RosterEntry; p?: Player }) => (r.e.onIr ? 2 : r.p && effectivePositions(r.e, r.p).every((x) => x === 'G') ? 1 : 0);
   rows.sort((a, b) => order(a) - order(b));
-  // Roster has no period toggle: games are always for next week.
-  const dates = new Set(week.dates);
+  const guided = useGuidedAdd();
+  const ask = (id: string, action: CardAction) => {
+    const plan = transact(requestFor(action, id, easternToday()));
+    // Activating a player when the active roster is full opens the guided screen (the same one an Add uses) instead of an error.
+    if (action === 'activate' && guided && refusedOnlyForFullRoster(plan)) return guided.start(id);
+    // Moving a player to IR when the IR is full (My Team and persistent Opponent Teams): pick a player on IR to activate instead; the swap is one transaction (2026-12-16).
+    if (action === 'ir' && swapApi && refusedOnlyForFullIr(plan)) return swapApi.start(id);
+    setPending({ id, action, plan });
+  };
+  // The full-IR swap in progress on My Team: the player waiting to go to IR, the message above the IR players (scrolled into view) and their Activate completing the swap.
+  // My Team uses the app's swap (it can be started from other pages and returns there); a persistent Opponent Team's swap starts and ends on its own roster page, so it is held here
+  // (in memory only; the page is keyed by team, so selecting another team ends it). The Matchup Planner's working rosters have no roster-size limit but the league's IR slots apply, with the same swap (2026-12-21).
+  const appSwap = useIrSwap();
+  const [teamSwapOut, setTeamSwapOut] = useState<string | null>(null);
+  const swapApi = !team ? appSwap : { outgoingId: teamSwapOut, start: setTeamSwapOut, end: () => setTeamSwapOut(null) };
+  const swapOut = swapApi?.outgoingId ?? null;
+  const swapRef = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (swapOut) swapRef.current?.scrollIntoView?.({ block: 'center' });
+  }, [swapOut]);
+  const swapIn = (activateId: string) => {
+    if (!swapOut || !swapApi) return;
+    const plan = transact(irSwapRequest(swapOut, activateId, easternToday()));
+    if (!plan.valid) return toast(plan.errors[0]?.message ?? 'That change is not allowed');
+    dispatch({ type: 'rosterTransaction', plan });
+    swapApi.end();
+  };
+  const firstIr = rows.find((r) => r.e.onIr && r.p)?.e.playerId;
+  // One action button: the Player Card's own look (red Drop, amber Move to IR, accent Activate), 12-15px icon, a full accessible name on every width.
+  const act = (action: CardAction, run: () => void) => (
+    <button key={action} type="button" className={`${LOOK[action].cls} r-act r-act-${action}`} aria-label={CARD_ACTION_LABEL[action]} title={CARD_ACTION_LABEL[action]} onClick={run}>
+      <svg viewBox="0 0 16 16" width={LOOK[action].size} height={LOOK[action].size} aria-hidden="true">
+        <path d={LOOK[action].path} transform={LOOK[action].turn ? 'rotate(-45 8 8)' : undefined} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+      <span className={action === 'ir' ? 'r-act-text r-ir-text' : 'r-act-text'}>{action === 'ir' ? <><span className="r-ir-pre">Move to </span>IR</> : CARD_ACTION_LABEL[action]}</span>
+    </button>
+  );
+  // A Matchup Planner working roster (no confirmation step): Move to IR is a planner transaction, so the league's IR slots hold; when IR is full the user picks a player to activate first (the same swap).
+  const scenarioIr = (id: string) => {
+    const plan = transact(requestFor('ir', id, easternToday()));
+    if (refusedOnlyForFullIr(plan) && swapApi) return swapApi.start(id);
+    if (!plan.valid) return toast(plan.errors[0]?.message ?? 'That change is not allowed');
+    dispatch({ type: 'rosterTransaction', plan });
+  };
+  const actions = (e: RosterEntry, p?: Player) => {
+    const id = e.playerId;
+    const run = (action: CardAction, scenario: () => void) => () => (mine ? ask(id, action) : scenario());
+    const out: React.ReactNode[] = [act('drop', run('drop', () => dispatch({ type: 'removePlayer', id })))];
+    if (e.onIr) out.push(act('activate', swapOut ? () => swapIn(id) : run('activate', () => dispatch({ type: 'updateEntry', id, patch: { onIr: false } }))));
+    else if (state.league.irSlots !== 0 && irEligible(p)) out.push(act('ir', run('ir', () => scenarioIr(id))));
+    return out;
+  };
   return (
     <section className="panel">
-      <div className="table-wrap">
-        <table className="roster-table">
-          <thead>
-            <tr>
-              <th>Player</th>
-              <th>Team</th>
-              <th className="r-elig-h" title="Fantasy positions this player can fill">Eligible</th>
-              <th className="r-status-h">Status</th>
-              <th className="n r-games-h" title={`NHL games next week (${formatRange(week.start, week.end)})`}>
-                Games next week
-              </th>
-              {/* Player Rater (2026-11-29), with your League Settings categories; on phones one line under each player. */}
-              {ROSTER_RATER_COLUMNS.map((c) => (
-                <th key={c.key} className="n r-pr" title={c.key === 'rost' ? c.title : `${c.title} (your League Settings categories)`}>
-                  {c.short}
-                </th>
-              ))}
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(({ e, p }) => {
-              if (!p) {
-                return (
-                  <tr key={e.playerId} className="missing">
-                    <td colSpan={5 + ROSTER_RATER_COLUMNS.length}>
-                      <span className="badge bad">Missing from Player Data</span> <span className="muted small">{e.playerId}</span>
-                    </td>
-                    <td>
-                      <button className="icon-btn" onClick={() => dispatch({ type: 'removePlayer', id: e.playerId })} aria-label="Remove">
-                        ✕
-                      </button>
-                    </td>
-                  </tr>
-                );
-              }
-              const pos = effectivePositions(e, p);
-              const games = playerGames(data.schedule, p, week.start, week.end).filter((g) => dates.has(g.date)).length;
-              return (
-                <tr key={e.playerId}>
-                  <td className="r-name">
-                    <PreferredToggle id={e.playerId} name={p.name} preferred={!!e.preferred} /> <PlayerName nhlId={p.nhlId} name={p.name} />
-                    {p.stints && p.stints.length > 1 && (
-                      <span className="badge" title={p.stints.map((s) => `${s.team}${s.from ? ` from ${s.from}` : ''}${s.to ? ` to ${s.to}` : ''}`).join('; ')}>
-                        Traded
-                      </span>
-                    )}
-                  </td>
-                  <td className="r-team" title={teams.get(p.team)?.name}>{p.team}</td>
-                  <td className="r-elig">
-                    <PosToggles
-                      value={pos}
-                      onChange={(v) => dispatch({ type: 'updateEntry', id: e.playerId, patch: { positionsOverride: sameSet(v, p.positions) ? undefined : v } })}
-                    />{' '}
-                    {e.positionsOverride ? (
-                      <button className="btn ghost small" onClick={() => dispatch({ type: 'updateEntry', id: e.playerId, patch: { positionsOverride: undefined } })} title={`Data: ${p.positions.join('/')}`}>
-                        reset
-                      </button>
-                    ) : p.eligibilitySource !== 'espn' ? (
-                      // ESPN eligibility is the norm and isn't labeled; flag only the exceptions.
-                      <span className="small muted" title={p.eligibilitySource === 'nhl' ? 'NHL listed position (no ESPN eligibility found)' : 'Entered by you'}>
-                        {p.eligibilitySource === 'nhl' ? 'NHL' : 'you'}
-                      </span>
-                    ) : null}
-                  </td>
-                  <td className="r-status">
-                    <select
-                      value={e.onIr ? 'ir' : 'active'}
-                      aria-label={`${p.name} status`}
-                      onChange={(ev) => dispatch({ type: 'updateEntry', id: e.playerId, patch: { onIr: ev.target.value === 'ir' } })}
-                    >
-                      <option value="active">Active</option>
-                      <option value="ir">IR</option>
-                    </select>
-                  </td>
-                  <td className="n r-games">{games}</td>
-                  {(() => {
-                    const v = rater.of(p.nhlId);
-                    const vals = [v?.pr7, v?.pr15, v?.pr30, v?.pr].map((x) => (rater.ready ? formatRating(x) : '…'));
-                    const rost = rater.ready ? formatRostered(rater.rostered(p.nhlId)) : '…';
-                    return (
-                      <>
-                        {vals.map((x, i) => (
-                          <td key={i} className="n r-pr">
-                            {x}
-                          </td>
-                        ))}
-                        <td className="n r-pr">{rost}</td>
-                        <td className="r-rater">
-                          {ROSTER_RATER_COLUMNS.slice(0, 4).map((c, i) => (
-                            <span key={c.key}>
-                              <b className="muted r-lbl">{c.short}</b> {vals[i]}
-                            </span>
-                          ))}
-                          <span>
-                            <b className="muted r-lbl">ROST</b> {rost}
-                            {/^\d/.test(rost) ? '%' : ''}
-                          </span>
-                        </td>
-                      </>
-                    );
-                  })()}
-                  <td className="r-remove">
-                    <button className="icon-btn" onClick={() => dispatch({ type: 'removePlayer', id: e.playerId })} aria-label={`Remove ${p.name}`} title="Remove">
-                      ✕
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+      {/* Directly above the player list, for every team (2026-12-22): judged live against the current league settings, so they come and go with the roster and the settings. */}
+      {limitWarnings(state.roster, state.league).map((text) => (
+        <div key={text} className="notice small roster-limit" role="alert">{text}</div>
+      ))}
+      <ul className="roster-list">
+        {rows.map(({ e, p }) => {
+          if (!p) {
+            return (
+              <li key={e.playerId} className="rrow missing">
+                <span className="badge bad">Missing from Player Data</span>
+                <button className="icon-btn" onClick={() => dispatch({ type: 'removePlayer', id: e.playerId })} aria-label="Remove">
+                  ✕
+                </button>
+              </li>
+            );
+          }
+          const pos = effectivePositions(e, p);
+          const confirming = mine && pending?.id === e.playerId ? pending : null;
+          return (
+            <Fragment key={e.playerId}>
+            {swapOut && e.playerId === firstIr && (
+              <li className="ir-swap" ref={swapRef}>
+                <span className="notice small" role="status">{IR_FULL_MESSAGE}</span>
+                <button type="button" className="btn small" onClick={swapApi!.end}>Cancel</button>
+              </li>
+            )}
+            <li key={e.playerId} className={`rrow${e.onIr ? ' on-ir' : ''}`}>
+              <span className="r-name">
+                {showStar && <PreferredToggle id={e.playerId} name={p.name} preferred={!!e.preferred} />}
+                <span className="r-name-text">
+                  <span className="r-name-line">
+                    <PlayerName nhlId={p.nhlId} name={p.name} />
+                  </span>
+                  <span className="r-meta">
+                    <span className="r-team" title={teams.get(p.team)?.name}>{p.team}</span>
+                    <InjuryBadge nhlId={p.nhlId} />
+                  </span>
+                </span>
+              </span>
+              <PosMenu
+                name={p.name}
+                value={pos}
+                source={p.eligibilitySource}
+                overridden={!!e.positionsOverride}
+                dataPositions={p.positions}
+                onChange={(v) => dispatch({ type: 'updateEntry', id: e.playerId, patch: { positionsOverride: sameSet(v, p.positions) ? undefined : v } })}
+                onReset={() => dispatch({ type: 'updateEntry', id: e.playerId, patch: { positionsOverride: undefined } })}
+              />
+              <span className="r-acts">{actions(e, p)}</span>
+              {confirming && (
+                <div className="r-confirm">
+                  <ActionConfirm action={confirming.action} playerId={e.playerId} name={p.name} teamName={teamName} plan={confirming.plan} onCancel={() => setPending(null)} onDone={() => setPending(null)} />
+                </div>
+              )}
+            </li>
+            </Fragment>
+          );
+        })}
+      </ul>
       <div className="panel-body small muted" style={{ borderTop: '1px solid var(--border)' }}>
-        {raterNotes(rater.ratings).map((n) => (
-          <span key={n} className="rater-note">
-            {n}{' '}
-          </span>
-        ))}
-        ★ Starred players get priority in automatically optimized lineups. Manual lineup changes take precedence. IR players don’t count toward the roster limit.
+        {/* The star sentence only where the rows show stars (a persistent Opponent Team's rows have none). */}
+        {showStar && '★ Starred players get priority in automatically optimized lineups. Manual lineup changes take precedence. '}IR players don’t count toward the roster limit.
       </div>
     </section>
   );
@@ -628,7 +690,7 @@ function RosterTable() {
  * action as before.
  */
 function ClearRosterButton() {
-  const { state, dispatch, toast } = useApp();
+  const { state, dispatch, team } = useApp();
   const [asking, setAsking] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
   if (state.roster.length === 0) return null;
@@ -641,6 +703,7 @@ function ClearRosterButton() {
       {asking && createPortal(
         <ConfirmClearDialog
           count={state.roster.length}
+          owner={team?.labels?.owner}
           onCancel={() => {
             setAsking(false);
             btn.current?.focus({ preventScroll: true });
@@ -648,7 +711,6 @@ function ClearRosterButton() {
           onConfirm={() => {
             setAsking(false);
             dispatch({ type: 'clearRoster' });
-            toast('Roster cleared');
           }}
         />,
         document.body,
@@ -658,13 +720,13 @@ function ClearRosterButton() {
 }
 
 /** The confirmation wording of Clear Roster (unchanged from the former native confirm()). */
-export const clearRosterMessage = (count: number) => `Remove all ${count} players from your roster? This can’t be undone. Your league settings are kept.`;
+export const clearRosterMessage = (count: number, owner = 'your') => `Remove all ${count} players from ${owner} roster? This can’t be undone. Your league settings are kept.`;
 
 /**
  * In-app confirmation for Clear Roster (replaces the native confirm(), which some desktop browsers suppress or auto-cancel, leaving the button doing nothing).
  * An alertdialog: Cancel has the initial focus, Escape / Cancel / the backdrop cancel, Tab stays inside the two buttons.
  */
-export function ConfirmClearDialog({ count, onCancel, onConfirm }: { count: number; onCancel: () => void; onConfirm: () => void }) {
+export function ConfirmClearDialog({ count, onCancel, onConfirm, owner }: { count: number; onCancel: () => void; onConfirm: () => void; owner?: string }) {
   const cancelBtn = useRef<HTMLButtonElement>(null);
   const confirmBtn = useRef<HTMLButtonElement>(null);
   const cancel = useRef(onCancel);
@@ -698,7 +760,7 @@ export function ConfirmClearDialog({ count, onCancel, onConfirm }: { count: numb
           </span>
           <div className="confirm-text">
             <h2 id="clear-roster-title" className="confirm-title">Clear Roster</h2>
-            <p id="clear-roster-msg" className="confirm-msg">{clearRosterMessage(count)}</p>
+            <p id="clear-roster-msg" className="confirm-msg">{clearRosterMessage(count, owner)}</p>
           </div>
         </div>
         <div className="confirm-actions">
@@ -706,7 +768,7 @@ export function ConfirmClearDialog({ count, onCancel, onConfirm }: { count: numb
             Cancel
           </button>
           <button type="button" className="btn danger" ref={confirmBtn} onClick={onConfirm}>
-            Remove all
+            Remove All
           </button>
         </div>
       </div>

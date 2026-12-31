@@ -1,5 +1,6 @@
-import { PlayerName } from './PlayerCard.tsx';
+import { InjuryBadge, PlayerName } from './PlayerCard.tsx';
 import { isLeagueComplete } from '../domain/league.ts';
+import { irEligible, IR_INELIGIBLE_HINT } from '../domain/injury.ts';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { addDays, easternToday, formatShort, weekday } from '../domain/dates.ts';
 import {
@@ -11,6 +12,7 @@ import {
   overrideFor,
   placeOptions,
   planIrChange,
+  destinationsOf,
   replaceOptions,
   summarizeDays,
   type DayChange,
@@ -18,13 +20,16 @@ import {
   type IrPlan,
   type Lineup,
 } from '../domain/lineupActions.ts';
-import { expandSeats, type DayResult, type LineupPlayer } from '../domain/optimizer.ts';
+import { canPlaySeat, expandSeats, type DayResult, type LineupPlayer } from '../domain/optimizer.ts';
 import { opponent } from '../domain/schedule.ts';
 import type { Game, ISODate } from '../domain/types.ts';
 import { lineupGroupTotals } from '../domain/capacity.ts';
+import { ConfirmDialog } from './ConfirmDialog.tsx';
 import { useApp, type Window } from './context.ts';
 import { PosBadges, PreferredToggle, RosterMismatchNotice } from './common.tsx';
 import { validateRoster } from '../domain/roster.ts';
+import { overLimit } from '../domain/rosterResolve.ts';
+import { useIrSwap } from './guidedAddContext.ts';
 import { ScheduleGrid } from './Schedule.tsx';
 
 /**
@@ -128,6 +133,8 @@ export function LineupView({ onGoRoster }: { onGoRoster: () => void }) {
   // (2026-11-28 redesign: one compact strip so the schedule starts near the top of the screen).
   // The saved roster vs the league settings, above the period cards (2026-12-04; My Roster shows the same issues).
   const savedIssues = validateRoster(state.roster, new Map(state.roster.flatMap((e) => { const p = resolve(e.playerId); return p ? [[e.playerId, p] as const] : []; })), state.league);
+  // A roster over the current league limits is not planned with (2026-12-22): nothing is calculated or shown as if it fit, and the saved lineups stay as they are.
+  if (overLimit(state.roster, state.league)) return <RosterMismatchNotice issues={savedIssues} onRoster={onGoRoster} onSettings={openSettings} />;
   const shared = (
     <>
       <RosterMismatchNotice issues={savedIssues} onRoster={onGoRoster} onSettings={openSettings} />
@@ -184,13 +191,13 @@ export function LineupView({ onGoRoster }: { onGoRoster: () => void }) {
 
 /** The period choices with their totals (only when the mode has more than one, e.g. playoff rounds). */
 function SummaryCards() {
-  const { windows, selected, dispatch, summarizeWindow, lineupPlayers } = useApp();
+  const { windows, selected, dispatch, summarizeWindow, lineupPlayers, bookPlayers, rosterOn } = useApp();
   const shown = windows.filter((w) => w.id !== 'custom' || selected.id === 'custom');
   return (
     <div className="cards cards-compact">
       {shown.map((w) => {
         const s = summarizeWindow(w);
-        const t = lineupGroupTotals(s.players, lineupPlayers);
+        const t = lineupGroupTotals(s.players, bookPlayers ?? lineupPlayers, rosterOn ? s.days : undefined); // with roster events, IR counts by the date the game was played, not by today's flag
         const pct = t.all.scheduled ? Math.round((t.all.inLineup / t.all.scheduled) * 100) : 0;
         return (
           <button
@@ -222,16 +229,57 @@ const WEEKDAYS = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
 /** Monday of the date's week. */
 const mondayOf = (d: ISODate) => addDays(d, -((new Date(`${d}T12:00:00Z`).getUTCDay() + 6) % 7));
 
+/** The headline and the Skaters / Goalies facts of the scheduled-games-fit summary: ONE presentation for the Games Optimizer Lineup tab and Matchup Planner. `owner` is "your" or "<team>’s". */
+function FitText({ summary, totals: t, owner = 'your' }: { summary: { usable: number; scheduled: number }; totals: ReturnType<typeof lineupGroupTotals>; owner?: string }) {
+  return (
+    <div className="lu-summary-text">
+      <div className="panel-head lu-summary-head">
+        {/* The period's name is in the period selector above, so the headline leads with the numbers. */}
+        <h2>
+          <span className="lu-big">
+            {summary.usable} of {summary.scheduled}
+          </span>{' '}
+          scheduled games fit {owner} lineup
+        </h2>
+      </div>
+      <p className="lu-facts small">
+        Skaters {t.skaters.inLineup}/{t.skaters.scheduled} · Goalies {t.goalies.inLineup}/{t.goalies.scheduled}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * Matchup Planner's scheduled-games-fit summary (2026-12-22): the same calculation (`summarizeWindow` + `lineupGroupTotals`) and text as Games Optimizer, read from the scoped team context it is
+ * rendered in, so it reflects the selected team's working roster and lineup over the matchup's own dates.
+ */
+export function FitSummary({ window: w, owner }: { window: Window; owner: string }) {
+  const { summarizeWindow, lineupPlayers, bookPlayers, rosterOn, team } = useApp();
+  const summary = summarizeWindow(w);
+  // A team scope's roster is its own working roster. The root's roster book and roster events (`bookPlayers`, `rosterOn`) are the user's Games Optimizer roster and must not be read for a matchup team.
+  const t = team
+    ? lineupGroupTotals(summary.players, lineupPlayers, team.rosterOn ? summary.days : undefined)
+    : lineupGroupTotals(summary.players, bookPlayers ?? lineupPlayers, rosterOn ? summary.days : undefined);
+  return (
+    <section className="panel lu-summary" aria-label={`Scheduled games that fit ${owner} lineup`}>
+      <FitText summary={summary} totals={t} owner={owner} />
+    </section>
+  );
+}
+
 /**
  * The period summary (headline, facts, the Team Schedule / Set Lineup switcher passed in as `switcher`, and the
  * your-changes bar; shown once above both views) or, with part="calendar", the day calendar (Set Lineup's day picker).
  */
-function PeriodOverview({ window: w, date, onDate, part, switcher }: { window: Window; date?: ISODate; onDate: (d: ISODate) => void; part: 'summary' | 'calendar'; switcher?: ReactNode }) {
-  const { days, summarizeWindow, lineupPlayers, dispatch } = useApp();
+export function PeriodOverview({ window: w, date, onDate, part, switcher }: { window: Window; date?: ISODate; onDate: (d: ISODate) => void; part: 'summary' | 'calendar'; switcher?: ReactNode }) {
+  const { days, summarizeWindow, lineupPlayers, bookPlayers, rosterOn, dispatch, team } = useApp();
+  const [asking, setAsking] = useState(false);
   const seats = useSeats();
   const summary = summarizeWindow(w);
-  const t = lineupGroupTotals(summary.players, lineupPlayers);
-  const perDay = useMemo(() => summarizeDays(w.dates.map((d) => days.get(d)!).filter(Boolean), lineupPlayers, seats), [w.dates, days, lineupPlayers, seats]);
+  const t = lineupGroupTotals(summary.players, bookPlayers ?? lineupPlayers, rosterOn ? summary.days : undefined);
+  // A matchup team's days are read with that team's own roster (2026-12-23): the saved My Team's `rosterOn` may lack a player of the working roster shown.
+  const dayRoster = team?.rosterOn ?? rosterOn ?? lineupPlayers;
+  const perDay = useMemo(() => summarizeDays(w.dates.map((d) => days.get(d)!).filter(Boolean), dayRoster, seats), [w.dates, days, dayRoster, seats]);
   const byDate = new Map(perDay.map((d) => [d.date, d]));
   const manualDates = perDay.filter((d) => d.manual).map((d) => d.date);
   // Calendar rows Monday–Sunday covering the period; dates outside it stay blank (e.g. gaps between rounds).
@@ -259,20 +307,7 @@ function PeriodOverview({ window: w, date, onDate, part, switcher }: { window: W
     );
   return (
     <section className="panel lu-summary" aria-label={`${w.name} overview`}>
-      <div className="lu-summary-text">
-        <div className="panel-head lu-summary-head">
-          {/* The period's name is in the period selector above, so the headline leads with the numbers. */}
-          <h2>
-            <span className="lu-big">
-              {summary.usable} of {summary.scheduled}
-            </span>{' '}
-            scheduled games fit your lineup
-          </h2>
-        </div>
-        <p className="lu-facts small">
-          Skaters {t.skaters.inLineup}/{t.skaters.scheduled} · Goalies {t.goalies.inLineup}/{t.goalies.scheduled}
-        </p>
-      </div>
+      <FitText summary={summary} totals={t} />
       {switcher}
       {manualDates.length > 0 && (
         <div className="lu-manual-bar">
@@ -283,12 +318,16 @@ function PeriodOverview({ window: w, date, onDate, part, switcher }: { window: W
           )}
           <button
             className="btn small"
-            onClick={() => {
-              if (confirm('Revert lineup changes?')) dispatch({ type: 'clearManual', dates: manualDates });
-            }}
+            onClick={() => setAsking(true)}
           >
             Reset {w.name} to Optimal
           </button>
+          {asking && (
+            <ConfirmDialog
+              title="Revert lineup changes?"
+              actions={[{ label: 'Cancel', run: () => setAsking(false) }, { label: 'Revert', look: 'danger', run: () => { setAsking(false); dispatch({ type: 'clearManual', dates: manualDates }); } }]}
+            />
+          )}
         </div>
       )}
     </section>
@@ -330,36 +369,43 @@ const matchupOf = (day: DayResult, id: string): { text: string; game?: Game } =>
 };
 
 /** Saves one date's new lineup (only that date changes), as before. True once saved; false (and a toast) if it failed. */
-function useSaveDay() {
-  const { state, dispatch, lineupPlayers, data, toast } = useApp();
+export function useSaveDay() {
+  const { state, dispatch, lineupPlayers, rosterOn, data, toast, team } = useApp();
   const seats = useSeats();
   return (date: ISODate, next: Lineup): boolean => {
     try {
-      dispatch({ type: 'setManual', date, override: overrideFor(date, next, lineupPlayers, seats, data.schedule, state.manual[date]?.notes) });
+      const override = team?.makeOverride ? team.makeOverride(date, next) : overrideFor(date, next, team?.rosterOn?.(date) ?? rosterOn?.(date) ?? lineupPlayers, seats, data.schedule, state.manual[date]?.notes);
+      dispatch({ type: 'setManual', date, override });
     } catch {
       toast('That change couldn’t be saved.');
       return false;
     }
-    toast('Lineup saved.');
     return true;
   };
 }
 
-function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: string, el: HTMLElement) => void; onFill: (seatKey: string, el: HTMLElement) => void }) {
-  const { days, lineupPlayers, dispatch, data, teams } = useApp();
+/** The team's players on a date: the saved roster in Games Optimizer, the team's members by date in a scoped context. */
+function useRosterOn(date: ISODate): LineupPlayer[] {
+  const { lineupPlayers, rosterOn, team } = useApp();
+  return team?.rosterOn ? team.rosterOn(date) : rosterOn ? rosterOn(date) : lineupPlayers;
+}
+
+export function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: string, el: HTMLElement) => void; onFill: (seatKey: string, el: HTMLElement) => void }) {
+  const { days, dispatch, data, teams, team } = useApp();
+  const roster = useRosterOn(date);
   const seats = useSeats();
   const save = useSaveDay();
   const day = days.get(date);
   if (!day) return null;
-  const byId = new Map(lineupPlayers.map((p) => [p.id, p]));
+  const byId = new Map(roster.map((p) => [p.id, p]));
   const seated = new Set(day.seats.flatMap((x) => (x.playerId ? [x.playerId] : [])));
-  const bench = lineupPlayers.filter((p) => !p.onIr && !seated.has(p.id));
+  const bench = roster.filter((p) => !p.onIr && !seated.has(p.id));
   // Bench players with a game first, then those without.
   bench.sort((a, b) => Number(!matchupOf(day, a.id).game) - Number(!matchupOf(day, b.id).game));
-  const ir = lineupPlayers.filter((p) => p.onIr);
-  const players = new Map(lineupPlayers.map((p) => [p.id, p]));
+  const ir = roster.filter((p) => p.onIr);
+  const players = new Map(roster.map((p) => [p.id, p]));
   const open = day.manual
-    ? bench.filter((p) => gameKind(day, p.id, players, seats) === 'opportunity').map((p) => ({ p, option: addOptions(day, p.id, lineupPlayers, seats).find((o) => o.kind === 'open') }))
+    ? bench.filter((p) => gameKind(day, p.id, players, seats) === 'opportunity').map((p) => ({ p, option: addOptions(day, p.id, roster, seats).find((o) => o.kind === 'open') }))
     : [];
   const nhlGames = data.schedule.gamesOn(date);
 
@@ -379,6 +425,7 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
           <span className={`lu-pos ${cls}`}>{posLabel}</span>
           <span className="lu-name">
             <PlayerName nhlId={p.nhlId} name={p.name} inButton />
+            <InjuryBadge nhlId={p.nhlId} />
             {kind !== 'starter' && <PosBadges positions={p.positions} />}
           </span>
           <span className={`lu-game ${m.game ? '' : 'muted'}`}>
@@ -386,7 +433,7 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
             {m.text}
           </span>
         </button>
-        <PreferredToggle id={p.id} name={p.name} preferred={!!p.preferred} />
+        {(!team?.rosterLocked || team.starrable) && <PreferredToggle id={p.id} name={p.name} preferred={!!p.preferred} />}
       </div>
     );
   };
@@ -401,15 +448,15 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
             · {day.usable} of {day.scheduled} games fit
           </span>
         </h2>
-        {day.manual ? <span className="badge manual">Your Changes</span> : <span className="badge good">Optimized</span>}
+        {day.manual ? <span className="badge manual">{team?.labels?.changed ?? 'Your Changes'}</span> : <span className="badge good">{team?.labels?.optimized ?? 'Optimized'}</span>}
       </div>
       <div className="panel-body lu-daily-body">
         {day.manualIssues.length > 0 && <div className="notice">Some of your changes for this day no longer apply and are being ignored: {day.manualIssues.join(' ')}</div>}
         {day.manual && (
           <div className="lu-manual-note">
-            <p className="section-hint">This day keeps your saved lineup; starring or unstarring players won’t change it. Choose Reset Day to Optimal to follow current stars.</p>
+            <p className="section-hint">{team?.labels?.note ?? 'This day keeps your saved lineup; starring or unstarring players won’t change it. Choose Reset Day to Optimal to follow current stars.'}</p>
             <button className="btn small" onClick={() => dispatch({ type: 'setManual', date, override: null })}>
-              Reset Day to Optimal
+              {team?.labels?.reset ?? 'Reset Day to Optimal'}
             </button>
           </div>
         )}
@@ -438,7 +485,7 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
               row(p, seat.label, 'starter')
             ) : (
               // A genuinely empty slot: says whether the roster has anyone who could fill it.
-              fillCandidates(day, seat.key, lineupPlayers, seats).length > 0 ? (
+              fillCandidates(day, seat.key, roster, seats).length > 0 ? (
                 <button key={seat.key} type="button" className="lu-row lu-starter lu-noone lu-fill" onClick={(e) => onFill(seat.key, e.currentTarget)} aria-label={`Empty ${seat.label} slot: choose a bench player`}>
                   <span className="lu-pos lu-starter">{seat.label}</span>
                   <span className="lu-empty">
@@ -449,7 +496,7 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
                 <div key={seat.key} className="lu-row lu-starter lu-noone">
                   <span className="lu-pos lu-starter">{seat.label}</span>
                   <span className="lu-empty">
-                    Empty <span className="small">· no eligible player on your roster</span>
+                    Empty <span className="small">· no eligible player on {team?.labels?.owner ?? 'your'} roster</span>
                   </span>
                 </div>
               )
@@ -458,7 +505,7 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
         </div>
         <h3 className="lu-sub">Bench</h3>
         <div className="lu-list lu-bench" aria-label="Bench">
-          {bench.length ? bench.map((p) => row(p, 'BN', 'bench')) : <div className="muted small">Everyone is in the lineup.</div>}
+          {bench.length ? bench.map((p) => row(p, team ? 'BE' : 'BN', 'bench')) : <div className="muted small">Everyone is in the lineup.</div>}
         </div>
         {ir.length > 0 && (
           <>
@@ -468,17 +515,20 @@ function DayLineup({ date, onPlayer, onFill }: { date: ISODate; onPlayer: (id: s
             </div>
           </>
         )}
-        <details className="lu-nhl">
-          <summary className="small">NHL games this day ({nhlGames.length})</summary>
-          <div className="game-chips">
-            {nhlGames.map((g) => (
-              <span key={g.id} className="game-chip" title={`${teams.get(g.away)?.name} at ${teams.get(g.home)?.name}`}>
-                {g.away} @ {g.home}
-              </span>
-            ))}
-            {nhlGames.length === 0 && <span className="muted small">No NHL games.</span>}
-          </div>
-        </details>
+        {/* Matchup Planner (2026-12-10): the day's NHL games have no use there and are not shown; Games Optimizer keeps its disclosure. */}
+        {!team && (
+          <details className="lu-nhl">
+            <summary className="small">NHL games this day ({nhlGames.length})</summary>
+            <div className="game-chips">
+              {nhlGames.map((g) => (
+                <span key={g.id} className="game-chip" title={`${teams.get(g.away)?.name} at ${teams.get(g.home)?.name}`}>
+                  {g.away} @ {g.home}
+                </span>
+              ))}
+              {nhlGames.length === 0 && <span className="muted small">No NHL games.</span>}
+            </div>
+          </details>
+        )}
       </div>
     </section>
   );
@@ -548,14 +598,16 @@ type IrStep = { kind: 'confirm' | 'done'; plan: IrPlan; toIr: boolean };
  * assignment, replacement and position options for that date, without the ★ and IR rows (★ is on the
  * grid row; IR belongs to the Lineup view), plus a way to open that day in the Lineup view.
  */
-function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: string; date: ISODate; onClose: () => void; onOpenInLineup?: () => void }) {
-  const { state, days, dispatch, lineupPlayers, selected, data, teams, toast } = useApp();
+export function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: string; date: ISODate; onClose: () => void; onOpenInLineup?: () => void }) {
+  const { state, days, dispatch, selected, data, teams, team, resolve } = useApp();
+  const roster = useRosterOn(date);
   const seats = useSeats();
   const save = useSaveDay();
   const [pending, setPending] = useState<Pending | null>(null);
   const [irStep, setIrStep] = useState<IrStep | null>(null);
+  const swap = useIrSwap();
   const day = days.get(date)!;
-  const byId = new Map(lineupPlayers.map((x) => [x.id, x]));
+  const byId = new Map(roster.map((x) => [x.id, x]));
   const p = byId.get(playerId);
   if (!p || !day) return null;
   const name = (id: string) => byId.get(id)?.name ?? id;
@@ -564,17 +616,51 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
   const irCount = state.roster.filter((e) => e.onIr).length;
   const activeCount = state.roster.length - irCount;
   const irFull = irCount >= state.league.irSlots;
+  // My Team with every IR slot taken: Move to IR opens My Team to pick a player on IR to activate (the full-IR swap, 2026-12-16) instead of being disabled.
+  const canSwap = irFull && !team && !!swap && state.league.irSlots > 0 && irCount > 0;
+  const noIrDesignation = !irEligible(resolve(playerId)); // fantasy IR needs an explicit injury designation (the planner and the dispatch enforce it too)
   const when = `${weekday(date)} ${formatShort(date)}`;
   const title = (
     <>
-      <b><PlayerName nhlId={p.nhlId} name={p.name} /></b> <PosBadges positions={p.positions} />
+      <b><PlayerName nhlId={p.nhlId} name={p.name} /></b> <InjuryBadge nhlId={p.nhlId} /> <PosBadges positions={p.positions} />
       <div className="small muted">
         {teams.get(p.team)?.name ?? p.team} · {when}: {m.text}
       </div>
     </>
   );
   let body: ReactNode;
-  if (pending) {
+  if (team) {
+    // Matchup Planner (owner request 2026-12-22): where the player can go and who is there. Choosing one saves it; no consequences, no confirmation. Games Optimizer keeps the list below.
+    const rows = destinationsOf(day, playerId, roster, seats);
+    body = (
+      <div className="stack">
+        <div className="lu-dests" role="group" aria-label="Lineup positions">
+          {rows.map((d) => {
+            const who = d.occupantId ? name(d.occupantId) : d.seatKey ? 'Empty' : 'Bench';
+            const cells = (
+              <>
+                <span className="lu-pos">{d.seatLabel}</span>
+                <span className={d.occupantId ? 'lu-name' : 'lu-empty'}>{who}</span>
+                {d.occupantId && <span className="lu-game muted">{matchupOf(day, d.occupantId).text}</span>}
+              </>
+            );
+            const { next } = d;
+            const key = `${d.seatKey ?? d.seatLabel}-${d.occupantId ?? ''}`;
+            return next ? (
+              <button key={key} type="button" className="lu-dest" aria-label={`${d.seatLabel} — ${who}`} onClick={() => save(date, next) && onClose()}>
+                {cells}
+              </button>
+            ) : (
+              <div key={key} className="lu-dest lu-dest-now" aria-current="true">
+                {cells}
+              </div>
+            );
+          })}
+        </div>
+        {!p.onIr && !seats.some((s) => canPlaySeat(p, s)) && <p className="small muted">No lineup slot in your league accepts {p.positions.join('/')}.</p>}
+      </div>
+    );
+  } else if (pending) {
     body = (
       <div className="stack">
         <p>
@@ -626,7 +712,6 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
             onClick={() => {
               dispatch({ type: 'applyIrChange', id: playerId, onIr: toIr, manual: plan.manual });
               setIrStep({ kind: 'done', plan, toIr });
-              toast(toIr ? `${p.name} moved to IR.` : `${p.name} moved off IR.`);
             }}
           >
             {toIr ? 'Move to IR' : 'Move off IR'}
@@ -657,11 +742,11 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
     // Simplified sheet (2026-11-26): the player's identity in the title, then every valid action as one flat
     // list (no headings, explanations or disclosure). A saved change closes the sheet.
     const kind = gameKind(day, playerId, byId, seats);
-    const replacements = seat ? replaceOptions(day, playerId, lineupPlayers, seats) : [];
-    const moves = seat ? moveOptions(day, playerId, lineupPlayers, seats).filter((x) => x.seatKey) : [];
-    const bench = seat ? moveOptions(day, playerId, lineupPlayers, seats).find((x) => !x.seatKey) : undefined;
-    const adds = !seat && !p.onIr && m.game ? addOptions(day, playerId, lineupPlayers, seats) : [];
-    const places = !seat && !p.onIr && !m.game ? placeOptions(day, playerId, lineupPlayers, seats) : [];
+    const replacements = seat ? replaceOptions(day, playerId, roster, seats) : [];
+    const moves = seat ? moveOptions(day, playerId, roster, seats).filter((x) => x.seatKey) : [];
+    const bench = seat ? moveOptions(day, playerId, roster, seats).find((x) => !x.seatKey) : undefined;
+    const adds = !seat && !p.onIr && m.game ? addOptions(day, playerId, roster, seats) : [];
+    const places = !seat && !p.onIr && !m.game ? placeOptions(day, playerId, roster, seats) : [];
     const act = (next: Lineup) => {
       if (save(date, next)) onClose();
     };
@@ -760,14 +845,15 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
           )}
           {/* IR action: in both the Set Lineup and the Team Schedule panel (Team Schedule since 2026-11-26). */}
           {p.onIr ? (
-            <button className="option-btn" onClick={() => setIrStep({ kind: 'confirm', toIr: false, plan: planIrChange(playerId, false, lineupPlayers, selected.dates, seats, data.schedule, state.manual) })}>
+            <button className="option-btn" onClick={() => setIrStep({ kind: 'confirm', toIr: false, plan: planIrChange(playerId, false, roster, selected.dates, seats, data.schedule, state.manual) })}>
               Move off IR
             </button>
           ) : (
             <button
               className="option-btn"
-              disabled={irFull}
-              onClick={() => setIrStep({ kind: 'confirm', toIr: true, plan: planIrChange(playerId, true, lineupPlayers, selected.dates, seats, data.schedule, state.manual) })}
+              disabled={(irFull && !canSwap) || noIrDesignation}
+              title={noIrDesignation ? IR_INELIGIBLE_HINT : undefined}
+              onClick={() => canSwap ? (swap!.start(playerId), onClose()) : setIrStep({ kind: 'confirm', toIr: true, plan: planIrChange(playerId, true, roster, selected.dates, seats, data.schedule, state.manual) })}
             >
               <span>
                 Move to IR
@@ -776,6 +862,9 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
             </button>
           )}
         </div>
+        {!seat && !p.onIr && day.players.find((x) => x.playerId === playerId)?.reason?.kind === 'injured' && (
+          <p className="small muted">{p.name} is out of the default lineup because of an injury status (change it on the Player Card). You can still choose a spot above.</p>
+        )}
         {!seat && !p.onIr && m.game && kind === 'constraint' && <p className="small muted">No lineup slot in your league accepts {p.positions.join('/')}.</p>}
         {onOpenInLineup && (
           <button className="btn small" onClick={onOpenInLineup}>
@@ -793,16 +882,17 @@ function PlayerSheet({ playerId, date, onClose, onOpenInLineup }: { playerId: st
 }
 
 /** Fill an empty lineup slot with any eligible bench player (2026-11-24); players with a game first. */
-function FillSheet({ date, seatKey, onClose }: { date: ISODate; seatKey: string; onClose: () => void }) {
-  const { days, lineupPlayers } = useApp();
+export function FillSheet({ date, seatKey, onClose }: { date: ISODate; seatKey: string; onClose: () => void }) {
+  const { days, team } = useApp();
+  const roster = useRosterOn(date);
   const seats = useSeats();
   const save = useSaveDay();
   const day = days.get(date);
   const seat = seats.find((s) => s.key === seatKey);
   if (!day || !seat) return null;
-  const byId = new Map(lineupPlayers.map((p) => [p.id, p]));
+  const byId = new Map(roster.map((p) => [p.id, p]));
   const filled = day.seats.find((x) => x.seat.key === seatKey)?.playerId;
-  const candidates = filled ? [] : fillCandidates(day, seatKey, lineupPlayers, seats);
+  const candidates = filled ? [] : fillCandidates(day, seatKey, roster, seats);
   return (
     <Sheet label={`Fill the ${seat.label} slot`} title={<b>Fill the {seat.label} slot · {weekday(date)} {formatShort(date)}</b>} onClose={onClose}>
       {filled ? (
@@ -817,16 +907,18 @@ function FillSheet({ date, seatKey, onClose }: { date: ISODate; seatKey: string;
             return (
               <button
                 key={playerId}
-                className={`option-btn ${option.gain ? 'gain' : ''}`}
+                className={`option-btn ${option.gain && !team ? 'gain' : ''}`}
                 onClick={() => {
                   save(date, option.next);
                   onClose();
                 }}
               >
                 <span>
-                  <b>{p.name}</b> <PosBadges positions={p.positions} /> <span className={`small ${m.game ? '' : 'muted'}`}>{m.text}</span>
+                  {/* In a scoped context (Matchup Planner) the name opens the Player Card; Games Optimizer's fill list is unchanged. */}
+                  <b>{team ? <PlayerName nhlId={p.nhlId} name={p.name} inButton /> : p.name}</b> <PosBadges positions={p.positions} /> <span className={`small ${m.game ? '' : 'muted'}`}>{m.text}</span>
                 </span>
-                <span className="small">{option.gain ? <span className="gain-text">Adds a game (+1)</span> : <span className="muted">No game: fills the slot only</span>}</span>
+                {/* The Matchup Planner shows no game gain (owner request 2026-12-22). */}
+                {!(team && option.gain) && <span className="small">{option.gain ? <span className="gain-text">Adds a game (+1)</span> : <span className="muted">No game: fills the slot only</span>}</span>}
               </button>
             );
           })}
