@@ -1,15 +1,15 @@
-import { useEffect, useMemo, useState, type MutableRefObject } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { defaultPositionsOf, draftPositions, eligibilityKey, searchDirectory, setOverride, SKATER_POSITIONS, isGoaliePositions, type EligibilityOverrides } from '../domain/eligibility.ts';
 import { leagueGaps, stillNeededMessage } from '../domain/setupGaps.ts';
-import { DEFAULT_LEAGUE, DEFAULT_PERIODS, isLeagueComplete, validateLeague, validatePeriod } from '../domain/league.ts';
+import { DEFAULT_LEAGUE, DEFAULT_PERIODS, hasNoPositionSlots, isLeagueComplete, validateLeague, validatePeriod } from '../domain/league.ts';
 import { GOALIE_CATEGORIES, SKATER_CATEGORIES, isScoringComplete, type ScoringSettings } from '../domain/scoring.ts';
 import type { LeagueConfig, Period, Player } from '../domain/types.ts';
+import { injuryLabel } from '../domain/injury.ts';
 import { useApp } from './context.ts';
 import { PosToggles } from './common.tsx';
+import { ConfirmDialog, type ConfirmAction } from './ConfirmDialog.tsx';
 import { enterNext } from './enterNext.ts';
-
-/** Asks before leaving the page with unsaved edits: true when it's fine to leave. */
-export type LeaveGuard = MutableRefObject<(() => boolean) | null>;
+import { useLeaveGuard, type LeaveGuard, type Leaving } from './useLeaveGuard.ts';
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -19,7 +19,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
  * (another tab or area, a link, a reload) asks first; staying keeps the edits.
  */
 export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
-  const { state, dispatch, toast } = useApp();
+  const { state, dispatch } = useApp();
   const [league, setLeague] = useState<LeagueConfig>(() => structuredClone(state.league));
   const [periods, setPeriods] = useState<Period[]>(() => structuredClone(state.periods));
   const [scoring, setScoring] = useState<ScoringSettings>(() => structuredClone(state.scoring));
@@ -36,21 +36,8 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
     setEligibility(structuredClone(state.eligibility));
     setBase({ league: state.league, periods: state.periods, scoring: state.scoring, eligibility: state.eligibility });
   }, [state.league, state.periods, state.scoring, state.eligibility]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    leaveGuard.current = () => !dirty || globalThis.confirm('Discard your unsaved league settings changes?');
-    return () => {
-      leaveGuard.current = null;
-    };
-  }, [dirty, leaveGuard]);
-  useEffect(() => {
-    if (!dirty) return;
-    const onUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onUnload);
-    return () => window.removeEventListener('beforeunload', onUnload);
-  }, [dirty]);
+  const [leaving, setLeaving] = useState<Leaving | null>(null);
+  useLeaveGuard(dirty, leaveGuard, setLeaving);
   // Blank fields may be saved (a new user can change playoff rounds first); invalid values may not.
   const leagueErrors = validateLeague(league, { allowBlank: true });
   const filledActive = league.slots.reduce((n, s) => n + (Number.isNaN(s.count) ? 0 : s.count), 0);
@@ -64,15 +51,29 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
   const hasErrors = leagueErrors.length > 0 || periodErrors.some(Boolean) || periods.length === 0 || !!scoringError;
 
   // Saving confirms the scoring categories shown (the user has reviewed them on this page).
-  const save = () => {
+  /** The flex-only question, with where the user was going if Save was chosen on the way out. */
+  const [flexAsk, setFlexAsk] = useState<{ then?: (() => void) | undefined } | null>(null);
+  // A blank slot count is zero (2026-12-10). A usable league is saved with its blanks as 0; an unfinished draft keeps them blank, as before.
+  const usableLeague = (l: LeagueConfig): LeagueConfig => (isLeagueComplete(l) ? { ...l, slots: l.slots.map((s) => (Number.isNaN(s.count) ? { ...s, count: 0 } : s)) } : l);
+  const effective = (l: LeagueConfig) => JSON.stringify(l.slots.map((s) => [s.id, Number.isNaN(s.count) ? 0 : s.count, s.accepts]));
+  // Confirm once, when a usable league with no position-specific slot is about to be saved (a flex-only league, or the whole section overlooked). Saving the same slots again, or a draft, does not ask.
+  const needsFlexConfirm = isLeagueComplete(league) && hasNoPositionSlots(league) && !(isLeagueComplete(base.league) && effective(base.league) === effective(league));
+  const save = (skipConfirm = false, then?: () => void) => {
+    if (!skipConfirm && needsFlexConfirm) {
+      setFlexAsk({ then });
+      return;
+    }
+    setFlexAsk(null);
+    const toSave = usableLeague(league);
+    setLeague(toSave);
     const confirmed = { ...scoring, confirmed: true };
-    dispatch({ type: 'setLeague', league });
+    dispatch({ type: 'setLeague', league: toSave });
     dispatch({ type: 'setPeriods', periods });
     dispatch({ type: 'setScoring', scoring: confirmed });
     if (!same(eligibility, state.eligibility)) dispatch({ type: 'setEligibility', eligibility });
     setScoring(confirmed);
-    setBase({ league, periods, scoring: confirmed, eligibility });
-    toast('Settings saved');
+    setBase({ league: toSave, periods, scoring: confirmed, eligibility });
+    then?.();
   };
   const discard = () => {
     setLeague(structuredClone(base.league));
@@ -96,9 +97,6 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
   return (
     <div className="stack">
       <section className="panel settings-page" aria-label="League Settings">
-        <div className="panel-head">
-          <h2>League Settings</h2>
-        </div>
         <div className="panel-body">
           {/* Only while something is incomplete: names it, and the fields themselves are outlined in amber. */}
           {gaps.length > 0 && (
@@ -115,6 +113,8 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
               <span>Every field is filled in. Press Save to finish.</span>
             </p>
           )}
+          <h3 className="settings-group">Required</h3>
+          <h3>Roster Settings</h3>
           <div className="form-row">
             <div className="field">
               <label htmlFor="rs">Roster Size (excluding IR)</label>
@@ -158,8 +158,6 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
             </div>
           )}
 
-          <EligibilityEditor draft={eligibility} onChange={setEligibility} />
-
           <h3>
             Scoring Categories{' '}
             {gapIds.has('scoring') && (
@@ -197,11 +195,12 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
               ))}
             </fieldset>
           </div>
-          {scoringError && (
-            <div className="notice error" style={{ marginTop: 8 }}>
-              {scoringError}
-            </div>
-          )}
+
+          <h3 className="settings-group">Optional</h3>
+
+          <EligibilityEditor draft={eligibility} onChange={setEligibility} />
+
+          <HealthStatusReset />
 
           <h3>
             Fantasy Playoff Rounds{' '}
@@ -244,12 +243,25 @@ export function LeagueSettingsPage({ leaveGuard }: { leaveGuard: LeaveGuard }) {
             {dirty ? 'Unsaved changes' : savedIncomplete || needsReview ? 'Save to confirm your League Settings' : ''}
           </span>
           <button className="btn ghost" disabled={!dirty} onClick={discard}>
-            Discard changes
+            Discard Changes
           </button>
-          <button className="btn primary" disabled={hasErrors} onClick={save}>
+          <button className="btn primary" disabled={hasErrors} onClick={() => save()}>
             Save League Settings
           </button>
         </div>
+        {flexAsk && <FlexOnlyDialog onBack={() => setFlexAsk(null)} onContinue={() => save(true, flexAsk.then)} />}
+        {/* Going to another tab with unsaved changes. Save is offered only when the page's own Save would work. */}
+        {leaving && (
+          <ConfirmDialog
+            title={hasErrors ? 'Discard Changes?' : 'Save Changes?'}
+            message={`Your league settings changes have not been saved.${hasErrors ? ' They can’t be saved until the errors on this page are fixed.' : ''}`}
+            actions={[
+              { label: 'Cancel', run: () => { setLeaving(null); leaving.from?.focus({ preventScroll: true }); } },
+              { label: 'Discard', run: leaving.leave },
+              ...(hasErrors ? [] : [{ label: 'Save', look: 'primary', run: () => { setLeaving(null); save(false, leaving.leave); } } satisfies ConfirmAction]),
+            ]}
+          />
+        )}
       </section>
     </div>
   );
@@ -351,5 +363,124 @@ function EligibilityEditor({ draft, onChange }: { draft: EligibilityOverrides; o
   );
 }
 
+/**
+ * "Reset Custom Player Health Statuses" (2026-12-22): clears every manual health status chosen on a Player Card (the existing `injuryOverrides`, Healthy included), so each player shows the status
+ * the NHL / ESPN data reports again. Nothing else is touched: rosters, IR assignments, lineups, league settings and position eligibility stay as they are. It acts at once (after one confirmation),
+ * not through League Settings' Save, because manual statuses are saved the moment they are chosen. Closed by default.
+ */
+function HealthStatusReset() {
+  const { state, dispatch, data } = useApp();
+  const [open, setOpen] = useState(false);
+  const stored = Object.keys(state.injuryOverrides).length;
+  // The players the reset changes: those whose manual status is in effect (a manual status equal to the reported one changes nobody and is not in effect). Read from the same directory the rest of the app uses.
+  const affected = useMemo(() => data.players.filter((p) => p.injurySource === 'manual').sort((a, b) => a.name.localeCompare(b.name)), [data.players]);
+  const count = affected.length;
+  const [asking, setAsking] = useState(false);
+  const [title, message] = resetStatusesConfirm(count).split('\n\n') as [string, string];
+  const reset = () => {
+    setAsking(false);
+    dispatch({ type: 'setInjuryOverrides', overrides: {} });
+  };
+  return (
+    <>
+      <h3 className="elig-head">
+        <button type="button" aria-expanded={open} aria-controls="health-reset-body" onClick={() => setOpen(!open)}>
+          Reset Custom Player Health Statuses
+          <span className={`team-chev elig-chev${open ? ' open' : ''}`} aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="16" height="16">
+              <path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </span>
+        </button>
+      </h3>
+      {open && (
+        <div id="health-reset-body" className="elig-body">
+          <p className="small muted">
+            {stored === 0 ? 'No players have a custom health status, so there is nothing to reset.' : count === 0 ? 'Saved custom statuses exist, but none currently changes a player’s status.' : `${count} ${count === 1 ? 'player has' : 'players have'} a custom health status.`}{' '}
+            Resetting restores the statuses reported by NHL / ESPN data. It does not change rosters, IR assignments, lineups or league settings.
+          </p>
+          {count > 0 && (
+            <ul className="hs-list" aria-label="Players whose custom health status will be reset">
+              {affected.map((p) => (
+                <li key={p.id} className="hs-row">
+                  <span className="hs-name">{p.name} {p.team}</span>
+                  <span className="hs-status">
+                    <span className="hs-field"><span className="hs-label">Custom:</span> <span className="hs-value">{injuryLabel(p.injuryStatus)}</span></span>
+                    <span className="hs-sep" aria-hidden="true">|</span>
+                    <span className="hs-field"><span className="hs-label">Reported:</span> <span className="hs-value">{injuryLabel(p.reportedInjuryStatus)}</span></span>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div>
+            <button type="button" className="btn small" disabled={stored === 0} onClick={() => setAsking(true)}>
+              Reset All Custom Health Statuses
+            </button>
+            {asking && stored > 0 && <ConfirmDialog title={title} message={message} actions={[{ label: 'Cancel', run: () => setAsking(false) }, { label: count === 0 ? 'Clear' : 'Reset', look: 'danger', run: reset }]} />}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/**
+ * The custom health status reset confirmation (approved wording 2026-12-22, Confirmed): a title that counts the statuses being reset, then what happens and what does not change. The reset itself
+ * (`setInjuryOverrides` with none) is unchanged. With saved statuses that currently change nobody (count 0) the title asks to clear them instead.
+ */
+export const resetStatusesConfirm = (count: number): string =>
+  `${count === 0 ? 'Clear the saved custom statuses?' : count === 1 ? 'Reset 1 custom status?' : `Reset all ${count} custom statuses?`}\n\n${count === 0 ? 'None of them changes a player’s status now. ' : ''}Players return to their NHL/ESPN-reported status. Rosters, IR assignments, lineups, and league settings stay unchanged.`;
+
 /** A saved override that does not apply to this player (invalid for him, or equal to his default) is not listed. */
 const isSkipped = (p: Player, draft: EligibilityOverrides) => draftPositions(p, draft).join() === defaultPositionsOf(p).join();
+
+/** The exact wording of the flex-only confirmation (owner copy 2026-12-10). */
+export const FLEX_ONLY_MESSAGE =
+  'No position-specific lineup slots have been entered. If your league uses only flex slots, you can continue. Otherwise, go back and enter the number of slots your league allows for each position.';
+
+/** In-app confirmation (the Clear Roster pattern): "Go back" has the initial focus; Escape and the backdrop go back; Tab stays inside the two buttons. */
+export function FlexOnlyDialog({ onBack, onContinue }: { onBack: () => void; onContinue: () => void }) {
+  const back = useRef<HTMLButtonElement>(null);
+  const go = useRef<HTMLButtonElement>(null);
+  const cancel = useRef(onBack);
+  cancel.current = onBack;
+  useEffect(() => {
+    back.current?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        cancel.current();
+      } else if (e.key === 'Tab') {
+        const a = back.current, b = go.current;
+        if (!a || !b) return;
+        const next = e.shiftKey ? (document.activeElement === a ? b : a) : document.activeElement === b ? a : b;
+        e.preventDefault();
+        next.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+  return (
+    <div className="backdrop confirm-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onBack()}>
+      <div className="panel modal confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="flex-only-title" aria-describedby="flex-only-msg">
+        <div className="confirm-body">
+          <div className="confirm-text">
+            <h2 id="flex-only-title" className="confirm-title">No position slots entered</h2>
+            <p id="flex-only-msg" className="confirm-msg">{FLEX_ONLY_MESSAGE}</p>
+          </div>
+        </div>
+        <div className="confirm-actions">
+          <button type="button" className="btn" ref={back} onClick={onBack}>
+            Go back
+          </button>
+          <button type="button" className="btn primary" ref={go} onClick={onContinue}>
+            Continue anyway
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

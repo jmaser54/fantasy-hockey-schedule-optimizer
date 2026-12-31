@@ -6,7 +6,7 @@
  * (`maxBipartiteMatching`) in the same priority order (`priorityOrder`).
  */
 import { maxBipartiteMatching } from './matching.ts';
-import { canPlaySeat, moveInLineup, optimizeDay, priorityOrder, type DayOverride, type DayResult, type LineupPlayer, type Seat } from './optimizer.ts';
+import { canPlaySeat, isOutOn, moveInLineup, optimizeDay, priorityOrder, type DayOverride, type DayResult, type LineupPlayer, type Seat } from './optimizer.ts';
 import type { ScheduleIndex } from './schedule.ts';
 import type { Game, ISODate } from './types.ts';
 
@@ -166,6 +166,48 @@ export function moveOptions(day: DayResult, playerId: string, roster: readonly L
   return out;
 }
 
+/** One row of the Matchup Planner's move list (2026-12-22): a seat or bench place, who holds it, and the lineup that choosing it gives. */
+export interface Destination {
+  /** Undefined: the bench. */
+  seatKey?: string;
+  seatLabel: string;
+  occupantId?: string;
+  /** Undefined: where the player is now (shown, not a choice). */
+  next?: Lineup;
+}
+
+/**
+ * Where a player can go on a date, in lineup order, then the bench. Every choice is one `moveInLineup` move: an occupied place swaps the two players (each must be eligible for the other's
+ * place), an empty one leaves the player's own seat empty, and nobody else moves. The player's own place is listed without a move; another seat of the same slot is left out (it changes
+ * nothing). A player on IR has no destinations.
+ */
+export function destinationsOf(day: DayResult, playerId: string, roster: readonly LineupPlayer[], seats: readonly Seat[]): Destination[] {
+  const players = new Map(roster.map((p) => [p.id, p]));
+  const p = players.get(playerId);
+  if (!p) return [];
+  if (p.onIr) return [{ seatLabel: 'IR', occupantId: playerId }];
+  const lineup = lineupOf(day);
+  const from = seats.find((s) => lineup[s.key] === playerId);
+  const out: Destination[] = [];
+  for (const seat of seats) {
+    if (seat.key === from?.key) out.push({ seatKey: seat.key, seatLabel: seat.label, occupantId: playerId });
+    if (seat.slotId === from?.slotId) continue;
+    const occupantId = lineup[seat.key] ?? undefined;
+    const next = moveInLineup(lineup, seats, players, playerId, seat.key, occupantId);
+    if (next) out.push({ seatKey: seat.key, seatLabel: seat.label, occupantId, next });
+  }
+  if (!from) return [...out, { seatLabel: 'BE', occupantId: playerId }];
+  const games = gamesOf(day);
+  const swaps = roster
+    .filter((q) => !q.onIr && !Object.values(lineup).includes(q.id))
+    .sort((a, b) => Number(!games.has(a.id)) - Number(!games.has(b.id)))
+    .flatMap((q) => {
+      const next = moveInLineup(lineup, seats, players, q.id, from.key, playerId);
+      return next ? [{ seatLabel: 'BE', occupantId: q.id, next }] : [];
+    });
+  return [...out, ...swaps, { seatLabel: 'BE', next: moveInLineup(lineup, seats, players, playerId, undefined, undefined)! }];
+}
+
 // ---------------------------------------------------------------------------
 // IR changes
 
@@ -218,10 +260,10 @@ export function planIrChange(
         const day = optimizeDay(date, after, seats, schedule);
         const games = gamesOf(day);
         const seatedIds = new Set(Object.values(lineup).filter(Boolean));
-        const bench = priorityOrder(after.filter((p) => !p.onIr && !seatedIds.has(p.id) && games.has(p.id)));
+        const bench = priorityOrder(after.filter((p) => !p.onIr && !isOutOn(p, date) && !seatedIds.has(p.id) && games.has(p.id)));
         const open = seats.filter((s) => vacated.includes(s.key));
         // Bench players with a game first, then (2026-11-24) players without one, so the seat isn't left empty.
-        const idle = priorityOrder(after.filter((p) => !p.onIr && !seatedIds.has(p.id) && !games.has(p.id)));
+        const idle = priorityOrder(after.filter((p) => !p.onIr && !isOutOn(p, date) && !seatedIds.has(p.id) && !games.has(p.id)));
         const candidates = [...bench, ...idle];
         const m = maxBipartiteMatching(candidates.length, open.length, candidates.map((p) => open.flatMap((s, i) => (canPlaySeat(p, s) ? [i] : []))));
         m.leftToRight.forEach((si, i) => si >= 0 && (lineup[open[si]!.key] = candidates[i]!.id));
@@ -317,9 +359,15 @@ export function benchStatus(day: DayResult, playerId: string, players: ReadonlyM
 }
 
 /** Per-day figures for the period overview, straight from the day results (no new optimization). */
-export function summarizeDays(days: readonly DayResult[], roster: readonly LineupPlayer[], seats: readonly Seat[]): DaySummary[] {
-  const players = new Map(roster.map((p) => [p.id, p]));
+export function summarizeDays(days: readonly DayResult[], roster: readonly LineupPlayer[] | ((date: ISODate) => readonly LineupPlayer[]), seats: readonly Seat[]): DaySummary[] {
+  // A function gives each date's own roster (Matchup Planner 2.0: membership and IR by date); a list is the one roster of every date, as before.
+  const cache = new Map<ISODate, Map<string, LineupPlayer>>();
+  const playersOf = (date: ISODate) => {
+    if (typeof roster !== 'function') return (cache.get('') ?? cache.set('', new Map(roster.map((p) => [p.id, p]))).get('')!);
+    return cache.get(date) ?? cache.set(date, new Map(roster(date).map((p) => [p.id, p]))).get(date)!;
+  };
   return days.map((d) => {
+    const players = playersOf(d.date);
     // Every benched player with a game, classified by the existing gameKind (IR players come back as 'ir').
     const opportunities: string[] = [];
     const noRoom: string[] = [];

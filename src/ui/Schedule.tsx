@@ -1,4 +1,4 @@
-import { PlayerName } from './PlayerCard.tsx';
+import { InjuryBadge, PlayerName } from './PlayerCard.tsx';
 import { useMemo, type CSSProperties } from 'react';
 import { formatShort, weekday } from '../domain/dates.ts';
 import { playerSchedule, summarizeDays } from '../domain/lineupActions.ts';
@@ -6,7 +6,7 @@ import { expandSeats, type LineupPlayer } from '../domain/optimizer.ts';
 import { opponent } from '../domain/schedule.ts';
 import type { ISODate } from '../domain/types.ts';
 import { useApp, type Window } from './context.ts';
-import { PosBadges, PreferredToggle } from './common.tsx';
+import { PreferredToggle } from './common.tsx';
 import { StickyHeadTable } from './StickyHead.tsx';
 
 /**
@@ -23,6 +23,20 @@ import { StickyHeadTable } from './StickyHead.tsx';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const isGoalie = (p: LineupPlayer) => p.positions.length > 0 && p.positions.every((x) => x === 'G');
 
+/** Team Schedule shows every name on exactly two lines: the first name, then the rest (the last name). One word leaves the second line empty. */
+export function TwoLineName({ name }: { name: string }) {
+  const cut = name.indexOf(' ');
+  const first = cut < 0 ? name : name.slice(0, cut);
+  const last = cut < 0 ? '' : name.slice(cut + 1);
+  return (
+    <>
+      <span className="sg-first">{first}</span>
+      {' '}
+      <span className="sg-last">{last}</span>
+    </>
+  );
+}
+
 export function ScheduleGrid({
   window: w,
   active,
@@ -32,12 +46,12 @@ export function ScheduleGrid({
   active?: { playerId: string; date: ISODate };
   onCell: (playerId: string, date: ISODate, el: HTMLElement) => void;
 }) {
-  const { days, lineupPlayers, state } = useApp();
+  const { days, lineupPlayers, rosterOn, state } = useApp();
   const list = useMemo(() => w.dates.map((d) => days.get(d)!).filter(Boolean), [w.dates, days]);
   // Each day's existing indicator (the same classification as Set Lineup's calendar, from the same day results):
   // red = an avoidable benching (a game fits an open eligible slot), yellow = games with no room in the lineup.
   const seats = useMemo(() => expandSeats(state.league.slots), [state.league.slots]);
-  const attention = useMemo(() => new Map(summarizeDays(list, lineupPlayers, seats).map((s) => [s.date, s.attention])), [list, lineupPlayers, seats]);
+  const attention = useMemo(() => new Map(summarizeDays(list, rosterOn ?? lineupPlayers, seats).map((s) => [s.date, s.attention])), [list, lineupPlayers, rosterOn, seats]);
   const groups = [
     { label: 'Skaters', rows: lineupPlayers.filter((p) => !p.onIr && !isGoalie(p)) },
     { label: 'Goalies', rows: lineupPlayers.filter((p) => !p.onIr && isGoalie(p)) },
@@ -119,10 +133,12 @@ export function ScheduleGrid({
                       <span className="sg-name-in">
                         <PreferredToggle id={p.id} name={p.name} preferred={!!p.preferred} />
                         <span className="sg-player">
-                          <span className="sg-pname"><PlayerName nhlId={p.nhlId} name={p.name} /></span>
+                          <span className="sg-pname"><PlayerName nhlId={p.nhlId} name={p.name} label={<TwoLineName name={p.name} />} /></span>
+                          {/* Second line: all positions as plain comma-separated text, then the NHL health badge (nothing when healthy). A fantasy IR slot has no marker (the IR group says it). */}
                           <span className="sg-meta">
-                            <PosBadges positions={p.positions} />
-                            {p.onIr && <span className="badge">IR</span>}
+                            <span className="sg-pos">{p.positions.join(', ')}</span>
+                            {' '}
+                            <InjuryBadge nhlId={p.nhlId} />
                           </span>
                         </span>
                       </span>

@@ -9,7 +9,7 @@
  * the Player Evaluator (current and completed seasons) works, and nothing logs an error.
  * Exits non-zero on any failure.
  */
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { sharedStatProblems } from '../src/data/pipeline/sharedStats.ts';
 import { pairProblems, SNAPSHOT_IDS_REQUIRED } from '../src/data/snapshot.ts';
@@ -17,14 +17,49 @@ import { addDays, easternToday, eachDate, nextWeek, thisWeek } from '../src/doma
 import { rateLeague } from '../src/domain/playerRater.ts';
 import { positionRanks, ranksInOrder } from '../src/domain/positionRank.ts';
 import { remainingFrom } from '../src/domain/tradeImpact.ts';
+import { checkFullRoster } from './fullRosterCheck.mjs';
+import { thinRankingFilter } from './thinRanking.ts';
+
+/** The Stats Normalizer's Filters panel (2026-12-17) holds the player pool, season / window, position, team and the statistical conditions, collapsed by default: open it before using one. */
+async function openFilters(p) {
+  const t = p.getByRole('button', { name: /^Filters/ }).first();
+  if ((await t.count()) && (await t.getAttribute('aria-expanded')) !== 'true') await t.click();
+  return p;
+}
+/** Position is a multi-select (2026-12-22) and the choice survives a reload, so a step that wants one position clears the others first (All) and presses it; All alone clears. */
+async function onlyPosition(p, name) {
+  const grp = (await openFilters(p)).locator('.filters-body [aria-label="Position"]');
+  const all = grp.getByRole('button', { name: 'All', exact: true });
+  if ((await all.getAttribute('aria-pressed')) !== 'true') await all.click();
+  if (name !== 'All') await grp.getByRole('button', { name, exact: true }).click();
+}
+/** What Min GP n was before 2026-12-17: one "Games played ≥ n" condition (none for 0). */
+async function setMinGp(p, n, toi = null) {
+  await openFilters(p);
+  const remove = p.getByRole('button', { name: /^Remove condition / });
+  while (await remove.count()) await remove.first().click();
+  if (String(n) !== '0') {
+    await p.getByRole('button', { name: '+ Add Condition' }).click();
+    await p.getByLabel('Condition 1: statistic').selectOption('gp'); // a new condition has no statistic until one is chosen (2026-12-22)
+    await p.getByLabel('Condition 1: value').fill(String(n));
+  }
+  if (toi !== null) {
+    await p.getByRole('button', { name: '+ Add Condition' }).click();
+    await p.getByLabel('Condition 2: statistic').selectOption('toiPerGame');
+    await p.getByLabel('Condition 2: value').fill(String(toi));
+  }
+}
 
 const base = (process.argv[2] ?? '').replace(/\/?$/, '/');
 if (!/^https?:\/\//.test(base)) {
   console.error('Usage: node scripts/smoke-test.mjs <site url>');
   process.exit(2);
 }
+/** Times the app found the stats and the Player Rater carrying different snapshot ids and fetched both again (2026-12-27), beyond the scenarios that cause it on purpose. */
+const snapshotMismatches = [];
 const fail = (msg) => {
   console.error(`FAIL: ${msg}`);
+  console.error(`snapshot mismatches before this failure: ${snapshotMismatches.length ? `\n  ${snapshotMismatches.join('\n  ')}` : 'none'}`);
   process.exit(1);
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -77,17 +112,36 @@ console.log(`live data OK: ${live.games.length} games, ${live.teams.length} team
 }
 
 // Player Cards game logs (2026-12-02): the live manifest and the player files are the same snapshot as the stats (retried like the pair above).
+// 2026-12-19 (after Refresh run 50497870493, a Player Card whose game log did not load): the manifest must also be this checkout's snapshot or a newer one (the same rule as the schedule
+// above, from the checkout's own public/data/gamelogs/manifest.json, which is the file this deploy was built from), and EVERY published player file must carry the stats' snapshot
+// (the rule `loadGameLog` enforces when a card opens), not a sample: a CDN serving some files of the previous deploy would otherwise only show up when a card happens to open one.
 {
+  const localManifest = JSON.parse(await readFile('public/data/gamelogs/manifest.json', 'utf8'));
+  // Only skaters this checkout has a game log for are expected live: the pipeline tolerates a few skaters without a log (§ game logs coverage, 1%), so a missing file is not by itself a defect.
+  const localLogs = new Set((await readdir('public/data/gamelogs')).filter((f) => /^\d+\.json$/.test(f)).map((f) => Number(f.replace('.json', ''))));
   let problem = 'not fetched';
   let stats;
   let manifest;
+  let checked = 0;
   for (let attempt = 1; attempt <= 10; attempt++) {
     try {
-      const get = async (u) => (await fetch(`${base}${u}?check=${Date.now()}`, { cache: 'no-store' })).json();
+      const get = async (u) => {
+        const res = await fetch(`${base}${u}?check=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`${u} → HTTP ${res.status}`);
+        return res.json();
+      };
       stats = await get('data/skater-stats.json');
       manifest = await get('data/gamelogs/manifest.json');
-      const sample = await Promise.all(stats.skaters.slice(0, 5).map((x) => get(`data/gamelogs/${x.nhlId}.json`)));
-      problem = manifest.snapshotId !== stats.snapshotId || manifest.statsFetchedAt !== stats.fetchedAt ? `manifest ${manifest.snapshotId} vs stats ${stats.snapshotId}` : sample.find((f) => f.snapshotId !== stats.snapshotId) ? 'a game log file is another snapshot' : '';
+      if (manifest.snapshotId !== stats.snapshotId || manifest.statsFetchedAt !== stats.fetchedAt) problem = `manifest ${manifest.snapshotId} vs stats ${stats.snapshotId}`;
+      else if (Date.parse(manifest.statsFetchedAt) < Date.parse(localManifest.statsFetchedAt)) problem = `the live game logs (${manifest.snapshotId}) are older than this checkout's (${localManifest.snapshotId})`;
+      else {
+        // Every skater's file that this checkout has: 32 at a time.
+        const ids = stats.skaters.map((x) => x.nhlId).filter((id) => localLogs.has(id));
+        const other = [];
+        for (let i = 0; i < ids.length; i += 32) other.push(...(await Promise.all(ids.slice(i, i + 32).map(async (id) => ({ id, f: await get(`data/gamelogs/${id}.json`).catch((e) => ({ error: e.message })) })))).filter(({ f }) => f.error || f.snapshotId !== stats.snapshotId));
+        checked = ids.length;
+        problem = other.length ? `${other.length} of ${ids.length} game log files are not the stats' snapshot or could not be read (first: ${other[0].id} ${other[0].f.error ?? `snapshot ${other[0].f.snapshotId}`})` : '';
+      }
     } catch (err) {
       problem = `could not fetch the game logs: ${err.message}`;
     }
@@ -96,7 +150,7 @@ console.log(`live data OK: ${live.games.length} games, ${live.teams.length} team
     await sleep(15_000);
   }
   if (problem) fail(`the live game logs are not one snapshot with the stats: ${problem}`);
-  console.log(`game logs OK: ${manifest.players} players, through ${manifest.gamesThrough}, snapshot ${manifest.snapshotId} (the stats' snapshot)`);
+  console.log(`game logs OK: ${manifest.players} players, through ${manifest.gamesThrough}, snapshot ${manifest.snapshotId} (the stats' snapshot; this checkout's ${localManifest.snapshotId}); all ${checked} skater files this checkout has were read and are on that snapshot`);
 }
 
 // Insights inputs (testing) live in the repository (data/derived/) and are validated by check-data.ts; since 2026-11-30
@@ -115,14 +169,96 @@ console.log(`live data OK: ${live.games.length} games, ${live.teams.length} team
 
 // 2. Drive the app.
 const browser = await chromium.launch();
+
+// Page errors of every page, kept so a failing Player Card wait can report them (2026-12-19).
+const pageDiag = new WeakMap();
+const trackPage = (p) => {
+  const d = { errors: [] };
+  pageDiag.set(p, d);
+  // The init scripts above read localStorage on about:blank documents, where Chromium denies it: known noise, not an app error, left out so it cannot be mistaken for the cause.
+  p.on('pageerror', (e) => { if (!/Failed to read the 'localStorage' property from 'Window': Access is denied/.test(e.message)) d.errors.push(`pageerror: ${e.message}`); });
+  p.on('console', (m) => { if (m.type() === 'error') d.errors.push(`console: ${m.text()}`); });
+  // A snapshot mismatch rebuilds the Stats Normalizer mid-step (the likely cause of the lost sort in runs 49700183297 and 52126414788), so it is logged when it happens, with the cache headers of the files served.
+  const served = [];
+  p.on('response', (r) => {
+    const file = /\/data\/(skater-stats|player-rater)\.json(\?snapshot-retry)?/.exec(r.url());
+    if (!file) return;
+    const h = r.headers();
+    served.push(`${file[1]}${file[2] ? ' (refetch)' : ''} HTTP ${r.status()}, last-modified ${h['last-modified'] ?? '?'}, age ${h.age ?? '?'}`);
+  });
+  p.on('console', (m) => {
+    if (!m.text().includes('carry different snapshot ids')) return;
+    const what = `${new Date().toISOString()} ${p.url()} | ${served.slice(-4).join(' | ') || 'no data responses seen'}`;
+    if (forcedMismatch.has(p.context())) console.log(`snapshot mismatch (forced by this test): ${what}`);
+    else {
+      snapshotMismatches.push(what);
+      console.log(`SNAPSHOT MISMATCH: the app fetched the stats and the Player Rater again: ${what}`);
+    }
+  });
+};
+/** Contexts whose snapshot ids a scenario changes on purpose. */
+const forcedMismatch = new WeakSet();
+const newContextOf = browser.newContext.bind(browser);
+browser.newContext = async (...args) => { const c = await newContextOf(...args); c.on('page', trackPage); return c; };
+
+/**
+ * Waits for an open Player Card's game table, and says WHAT is wrong when it does not come (2026-12-19; Refresh run 50497870493 only said "waiting for .card-table" after 15 s).
+ * `.card-table` needs the player's game log (two requests, manifest and player file, whose snapshot ids must agree: `loadGameLog`), a built timeline and at least one selected category.
+ * The wait ends as soon as the card has left "Loading…": with the table, or with its own note (no data, could not be loaded, no categories), which is then reported as it is.
+ * The timeout is unchanged (15 s): it only ever decides "still loading", and that is reported with the requests the card made.
+ */
+async function cardTable(pg, label, timeout = 15_000) {
+  const verdict = await pg
+    .waitForFunction(() => {
+      if (document.querySelector('.card-table')) return 'table';
+      if (!document.querySelector('[role="dialog"].player-card')) return 'closed';
+      const note = document.querySelector('[role="dialog"].player-card .card-note')?.textContent?.trim();
+      return note && !/^Loading/.test(note) ? `note: ${note}` : false;
+    }, null, { timeout })
+    .then((h) => h.jsonValue(), () => 'still loading');
+  if (verdict === 'table') return;
+  const note = await pg.evaluate(() => [...document.querySelectorAll('[role="dialog"].player-card .card-note')].map((n) => n.textContent.trim()).join(' | ')).catch(() => '');
+  const requests = await pg
+    .evaluate(() => performance.getEntriesByType('resource').filter((e) => /\/data\/(gamelogs|player-rater)/.test(e.name)).map((e) => `${e.name.split('/data/')[1].replace(/\?.*$/, '')} HTTP ${e.responseStatus || '?'} ${Math.round(e.duration)} ms`).slice(-8))
+    .catch(() => []);
+  // The same two files the card reads, once more from the page, with their snapshot ids.
+  const reread = await pg
+    .evaluate(async () => {
+      const id = [...performance.getEntriesByType('resource')].map((e) => /\/gamelogs\/(\d+)\.json/.exec(e.name)?.[1]).filter(Boolean).at(-1);
+      const root = new URL('data/', document.baseURI).href;
+      const read = async (u) => {
+        try {
+          const r = await fetch(u, { cache: 'no-cache' });
+          const j = r.ok ? await r.json() : null;
+          return `HTTP ${r.status}${j ? ` snapshot ${j.snapshotId}` : ''}`;
+        } catch (e) {
+          return `failed: ${e.message}`;
+        }
+      };
+      return { id, manifest: await read(`${root}gamelogs/manifest.json`), file: id ? await read(`${root}gamelogs/${id}.json`) : 'no game log file was requested' };
+    })
+    .catch((e) => ({ error: e.message }));
+  const errors = pageDiag.get(pg)?.errors ?? [];
+  fail(
+    `${label}: no game table in the Player Card (${verdict}).\n` +
+      `  card note: ${note || '(none)'}\n` +
+      `  game log requests: ${requests.length ? requests.join('; ') : '(none seen)'}\n` +
+      `  read again now: manifest ${reread.manifest ?? reread.error}; player file ${reread.id ?? '?'} ${reread.file ?? ''}\n` +
+      `  browser errors: ${errors.length ? errors.slice(0, 3).join(' / ') : '(none)'}`,
+  );
+}
 // A context (not browser.newPage) so a second tab can share this tab's saved data.
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
 const page = await context.newPage();
+// Browser errors, kept only so a failing check can report them (see the Player Rankings sort step).
+const browserErrors = [];
+page.on('pageerror', (e) => browserErrors.push(`pageerror: ${e.message}`));
+page.on('console', (m) => m.type() === 'error' && browserErrors.push(`console.error: ${m.text()}`));
 
 // Storage isolation: the live and testing sites share one domain, so each uses its own key. Seed
 // the other site's key with a different roster; this site must never read, sync from or change it.
-const siteKey = /\/fantasy-hockey-schedule-optimizer-testing\/$/.test(new URL(base).pathname) ? 'playoff-optimizer-testing:v1' : 'playoff-optimizer:v1';
-const otherKey = siteKey === 'playoff-optimizer:v1' ? 'playoff-optimizer-testing:v1' : 'playoff-optimizer:v1';
+const siteKey = /\/fantasy-hockey-schedule-optimizer-testing\/$/.test(new URL(base).pathname) ? 'playoff-optimizer-testing:v2' : 'playoff-optimizer:v2';
+const otherKey = siteKey === 'playoff-optimizer:v2' ? 'playoff-optimizer-testing:v2' : 'playoff-optimizer:v2';
 const otherSiteData = JSON.stringify({ version: 1, roster: [{ playerId: 'nhl-8477492', onIr: false }, { playerId: 'nhl-8478483', onIr: false }] });
 await context.addInitScript(([k, v]) => localStorage.getItem(k) === null && localStorage.setItem(k, v), [otherKey, otherSiteData]);
 
@@ -145,7 +281,6 @@ await context.route(/google-analytics\.com\/(g|[a-z]\/)?collect/, (route) => {
 });
 const errors = [];
 const dialogs = [];
-let dismissNextDialog = false;
 // Failed loads from Google's analytics hosts are expected on networks that block the tag;
 // they are not app errors.
 const isAnalytics = (url = '') => /googletagmanager\.com|google-analytics\.com/.test(url);
@@ -153,16 +288,14 @@ const watch = (p) => {
   p.on('pageerror', (e) => errors.push(String(e)));
   p.on('console', (m) => m.type() === 'error' && !isAnalytics(m.location().url) && errors.push(m.text()));
   p.on('dialog', (d) => {
-    dialogs.push(d.message());
-    if (dismissNextDialog) {
-      dismissNextDialog = false;
-      d.dismiss();
-    } else d.accept();
-  }); // Reset <period> to Optimal and leaving unsaved League Settings ask for confirmation
+    // The app asks in the page itself: a browser may block these pop-ups (2026-12-29). Only the browser's own "leave this page?" is expected.
+    if (d.type() !== 'beforeunload') dialogs.push(d.message());
+    d.accept();
+  });
 };
 watch(page);
 /** Poll until check() is true, or fail with msg. */
-const gViewReady = (pg) => pg.waitForFunction(() => { const m = [...document.querySelectorAll('.rank-table tbody:not(.pinned-rows) tr .ev-meta')].slice(0, 12); return m.length >= 5 && m.every((e) => /^G ·/.test(e.textContent.trim())); }, null, { timeout: 30_000 }); // the G view has replaced the All table
+const gViewReady = (pg) => pg.waitForFunction(() => { const m = [...document.querySelectorAll('.rank-table tbody:not(.pinned-rows) tr .ev-meta')].slice(0, 12); return m.length >= 5 && m.every((e) => / · G( \[|$)/.test(e.textContent.trim())); }, null, { timeout: 30_000 }); // the G view has replaced the All table
 const until = async (check, msg, ms = 5000) => {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (await check()) return;
   fail(msg);
@@ -172,7 +305,7 @@ const until = async (check, msg, ms = 5000) => {
 // on top of this one can't change them. Expectations come from the fetched files (who leads in points,
 // a player's GP), never from fixed rankings, values or timestamps.
 
-const evalKey = /\/fantasy-hockey-schedule-optimizer-testing\/$/.test(new URL(base).pathname) ? 'playoff-evaluator-testing:v1' : 'playoff-evaluator:v1';
+const evalKey = /\/fantasy-hockey-schedule-optimizer-testing\/$/.test(new URL(base).pathname) ? 'playoff-evaluator-testing:v2' : 'playoff-evaluator:v2';
 /** "20242025" → "2024–25", as the app labels seasons. */
 const seasonLabel = (s) => `${s.slice(0, 4)}–${s.slice(6)}`;
 
@@ -233,13 +366,13 @@ async function checkHistoricalRater(h, basis) {
   const rowText = await first.innerText();
   if (!/-?\d+\.\d{2}/.test(rowText)) fail(`${h.season} ${basis}: first row shows no Player Rater value: ${rowText.replace(/\s+/g, ' ')}`);
   if (Object.keys(rater.goalies).length === 0) fail(`${h.season}: rater has no goalies`);
-  await page.locator('.rank-controls [aria-label="Position"] button', { hasText: /^G$/ }).click();
+  await onlyPosition(page, 'G');
   await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 10_000 });
   const g = await page.locator('.rank-table tbody tr').first().locator('.ev-name span').first().innerText();
   if (!g || /not in player data/i.test(g)) fail(`${h.season} ${basis}: goalie row "${g}"`);
   const gHeads = (await page.locator('.rank-table thead th').allInnerTexts()).map((t) => t.replace(/[↑↓]/g, '').trim());
   if (!gHeads.includes('PR')) fail(`${h.season} ${basis}: goalie table lacks PR`);
-  await page.locator('.rank-controls [aria-label="Position"] button', { hasText: /^All$/ }).click();
+  await onlyPosition(page, 'All');
   await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 10_000 });
   console.log(`historical ${seasonLabel(h.season)} Player Rater OK (${basis}): ${Object.keys(rater.skaters).length} skaters, ${Object.keys(rater.goalies).length} goalies, first goalie ${g}`);
 }
@@ -256,7 +389,7 @@ async function checkHistoricalSeasons(rosterSaved) {
   const savedPrefs = () => page.evaluate((k) => JSON.parse(localStorage.getItem(k) ?? '{}'), evalKey);
   const firstRowName = () => page.locator('.rank-table tbody tr').first().locator('.ev-name span').first().innerText();
   const showSeason = async (season) => {
-    await select.selectOption(season);
+    await openFilters(page); await select.selectOption(season);
     await page.locator('.eval-head', { hasText: `NHL ${seasonLabel(season)} regular season (final)` }).waitFor({ timeout: 30_000 });
     await page.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
   };
@@ -281,8 +414,7 @@ async function checkHistoricalSeasons(rosterSaved) {
   };
 
   // Player Rankings (where the evaluator check left off): a new visitor starts on the current season.
-  for (const tab of ['Player Rankings', 'My Players']) {
-    await page.getByRole('tab', { name: tab }).click();
+  for (const tab of ['Player Rankings']) {
     await select.waitFor({ timeout: 30_000 });
     const labels = await options(select);
     for (const h of seasons) if (!labels.includes(seasonLabel(h.season))) fail(`${tab}: season selector lacks ${seasonLabel(h.season)} (${labels.join(', ')})`);
@@ -292,18 +424,17 @@ async function checkHistoricalSeasons(rosterSaved) {
   const currentBench = await benchSelect.inputValue();
   const currentOptions = await options(benchSelect);
 
-  // Each completed season on Player Rankings: its own data, Full season (totals) and Per game.
-  await page.getByRole('tab', { name: 'Player Rankings' }).click();
+  // Each completed season on Player Rankings: its own data, Full season (totals) and Per Game.
   for (const h of seasons) {
     const file = files.get(h.season);
     await showSeason(h.season);
     // With the season's Player Rater published (2026-12-02) the default order is the Player Rater, not the first scoring category.
     const hasRater = (await fetch(`${base}data/player-rater-${h.season}.json`)).ok;
     const opts = await options(benchSelect);
-    if (opts.join('|') !== 'Actuals|Per game|Per 60') fail(`${h.season}: benchmark options ${opts.join(', ')}`);
+    if (opts.join('|') !== 'Actuals|Per Game|Per 60') fail(`${h.season}: benchmark options ${opts.join(', ')}`);
     if (h !== seasons[0] && (await benchSelect.inputValue()) !== 'per-60') fail(`${h.season}: Per 60, chosen on the previous season, did not carry over (${await benchSelect.inputValue()})`);
     if (h === seasons[0]) {
-      // Period switch (2026-12-06): League max is not offered for a completed season, so it shows Actuals, and the saved choice is left alone for the current season.
+      // Period switch (2026-12-06): League Max is not offered for a completed season, so it shows Actuals, and the saved choice is left alone for the current season.
       if ((await benchSelect.inputValue()) !== 'full-season') fail(`${h.season}: the unsupported ${currentBench} did not fall back to Actuals (${await benchSelect.inputValue()})`);
       if ((await savedPrefs()).benchmark?.kind !== currentBench) fail(`viewing ${h.season} changed the saved benchmark ${currentBench}: ${JSON.stringify((await savedPrefs()).benchmark)}`);
     }
@@ -315,20 +446,20 @@ async function checkHistoricalSeasons(rosterSaved) {
     await checkHistoricalRater(h, 'actuals');
     await benchSelect.selectOption('per-game');
     await page.locator('.bench-main', { hasText: /per game played/i }).waitFor({ timeout: 10_000 });
-    // The visit starts sorted by the regular stats (2026-12-02): under Per game the first row is the goals (total) leader; Sort by Normalized Stats gives the per-game leader.
+    // The visit starts sorted by the regular stats (2026-12-02): under Per Game the first row is the goals (total) leader; Sort by Normalized Stats gives the per-game leader.
     const regularTop = await firstRowName();
-    if (!hasRater && !leaders(file.skaters, (x) => x.goals).has(regularTop)) fail(`${h.season} Per game, default Regular Stats sort: ${regularTop} is not the season's goals leader in the snapshot`);
-    await page.getByRole('button', { name: /^Sort columns by/ }).click();
+    if (!hasRater && !leaders(file.skaters, (x) => x.goals).has(regularTop)) fail(`${h.season} Per Game, default Regular Stats sort: ${regularTop} is not the season's goals leader in the snapshot`);
+    await page.getByRole('button', { name: /^Sort and Filter by/ }).click();
     await page.getByRole('menuitemradio', { name: 'Normalized Stats', exact: true }).click();
     await page.waitForTimeout(300);
     const perGameTop = await firstRowName();
-    if (!hasRater && !leaders(file.skaters, (x) => x.goals / x.gamesPlayed).has(perGameTop)) fail(`${h.season} Per game: ${perGameTop} is not the season's goals-per-game leader in the snapshot`);
+    if (!hasRater && !leaders(file.skaters, (x) => x.goals / x.gamesPlayed).has(perGameTop)) fail(`${h.season} Per Game: ${perGameTop} is not the season's goals-per-game leader in the snapshot`);
     // The first row can be a goalie (the All table orders skaters and goalies together by PR once the season's rater is published): read the first skater row.
     const cell = await page.locator('.rank-table tbody tr', { has: page.locator('.ev-cell b') }).first().locator('.ev-cell b').first().innerText();
     // Normalized counts show at most three decimals under Per Game, with no meaningless trailing zero (0.900 reads 0.9, 1.000 reads 1).
-    if (!/^\d+(\.\d{0,2}[1-9])?$/.test(cell)) fail(`${h.season} Per game: normalized cell "${cell}"`);
+    if (!/^\d+(\.\d{0,2}[1-9])?$/.test(cell)) fail(`${h.season} Per Game: normalized cell "${cell}"`);
     await checkHistoricalRater(h, 'per-game');
-    await page.getByRole('button', { name: /^Sort columns by/ }).click();
+    await page.getByRole('button', { name: /^Sort and Filter by/ }).click();
     await page.getByRole('menuitemradio', { name: 'Regular Stats', exact: true }).click();
     // Per 60 (2026-12-07): offered, saved as the same choice the current season uses, and computed from this season's snapshot.
     await benchSelect.selectOption('per-60');
@@ -337,68 +468,78 @@ async function checkHistoricalSeasons(rosterSaved) {
     const per60Checked = await per60Rows(h, file, '.rank-table tbody:not(.pinned-rows) tr', '.rank-table .sh-under th', 'Player Rankings');
     await checkHistoricalRater(h, 'per-60');
     console.log(`historical ${seasonLabel(h.season)} Per 60 OK: Player Rankings goals per 60 match the snapshot (${per60Checked} rows)`);
-    console.log(`historical ${seasonLabel(h.season)} OK: Full season leader ${top}; Per game leader ${perGameTop}`);
+    console.log(`historical ${seasonLabel(h.season)} OK: Full season leader ${top}; Per Game leader ${perGameTop}`);
   }
 
-  // The last season and Per game are saved and survive a reload.
+  // The last season and Per Game are saved and survive a reload.
   const last = seasons[seasons.length - 1].season;
   let prefs = await savedPrefs();
   if (prefs.season !== last || prefs.historicalBasis !== 'per-game' || prefs.benchmark?.kind !== 'per-60') fail(`season preferences not saved: ${JSON.stringify(prefs)}`);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.locator('.eval-head', { hasText: `NHL ${seasonLabel(last)} regular season (final)` }).waitFor({ timeout: 30_000 });
+  // The header appears before the season's files arrive (2026-12-23): the controls and table the checks below read come with the rows, as showSeason waits for.
+  await page.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
   if ((await select.inputValue()) !== last || (await benchSelect.inputValue()) !== 'per-60') fail(`after reload: ${await select.inputValue()} / ${await benchSelect.inputValue()}`);
 
-  // My Players follows the same season; the roster player's GP is that season's.
-  await page.getByRole('tab', { name: 'My Players' }).click();
-  await page.locator('.eval-table tbody tr', { hasText: 'Connor McDavid' }).waitFor({ timeout: 30_000 });
-  if ((await select.inputValue()) !== last) fail(`My Players shows ${await select.inputValue()}, not the saved ${last}`);
-  const line = files.get(last).skaters.find((x) => x.name === 'Connor McDavid');
-  const gp = (await page.locator('.eval-table tbody tr', { hasText: 'Connor McDavid' }).locator('td').first().innerText()).trim();
-  if (line ? gp !== String(line.gamesPlayed) : !/No NHL games/.test(await page.locator('.eval-table tbody tr', { hasText: 'Connor McDavid' }).innerText())) {
-    fail(`My Players ${last}: McDavid shows "${gp}", snapshot has ${line?.gamesPlayed ?? 'no games'}`);
-  }
-  // My Players: Per 60 carries over and McDavid's goals per 60 come from this season's snapshot.
-  if ((await benchSelect.inputValue()) !== 'per-60') fail(`My Players ${last}: benchmark is ${await benchSelect.inputValue()}, not the Per 60 chosen on Player Rankings`);
-  if (line) {
-    await page.locator('.bench-main', { hasText: /per 60 minutes/ }).waitFor({ timeout: 10_000 });
-    const mhs = (await page.locator('.eval-table thead th').allTextContents()).map((t) => t.replace(/[↓↑\s]/g, '')).filter(Boolean);
-    const mg = mhs.indexOf('G') - 1;
-    const goalsCell = page.locator('.eval-table tbody tr', { hasText: 'Connor McDavid' }).locator('td').nth(mg);
-    const primary = parseFloat(await goalsCell.locator('b').innerText());
-    const want = (line.goals * 3600) / (line.gamesPlayed * line.toiPerGame);
-    if (!(Math.abs(primary - want) <= 0.006)) fail(`My Players ${last} Per 60: McDavid goals show ${primary}, snapshot gives ${want.toFixed(3)}`);
-  }
-  console.log(`historical persistence OK: ${seasonLabel(last)} and Per 60 kept after reload, on both pages, My Players computed from the snapshot`);
+  console.log(`historical persistence OK: ${seasonLabel(last)} and Per 60 kept after reload, on Player Rankings`);
 
-  // My Players keeps its sort when the season changes, as Player Rankings does (2026-12-08): sort Goals, change the season both ways, the same column and direction stay; a sort on a column the other season lacks (PR7) is ignored there and returns with the column.
+  // Player Rankings keeps its sort when the season changes, as Player Rankings does (2026-12-08): sort Goals, change the season both ways, the same column and direction stay; a sort on a column the other season lacks (PR7) is ignored there and returns with the column.
   {
-    const sortedHeader = () => page.evaluate(() => [...document.querySelectorAll('.eval-table thead th')].filter((t) => t.getAttribute('aria-sort') && t.getAttribute('aria-sort') !== 'none').map((t) => `${t.textContent.replace(/[↓↑\s]/g, '')}:${t.getAttribute('aria-sort')}`).join('|'));
-    // Desktop header arrangement (2026-12-08): the view toggle (All / Scoring / ...) is first, so its All lines up with All in the position toggle.
-    const lefts = await page.evaluate(() => ({ view: document.querySelector('.panel-head.no-rule .segmented[aria-label="Stat group"] button')?.getBoundingClientRect().left, pos: document.querySelector('.rank-controls .segmented button')?.getBoundingClientRect().left, menus: document.querySelector('.ev-menus')?.getBoundingClientRect().left }));
-    if (lefts.view === undefined || Math.abs(lefts.view - lefts.pos) > 1 || (lefts.menus !== undefined && lefts.menus < lefts.view)) fail(`My Players desktop controls: the view toggle is not first and aligned with the position toggle ${JSON.stringify(lefts)}`);
+    const sortedHeader = () => page.evaluate(() => [...new Set([...document.querySelectorAll('.eval-table thead th')].filter((t) => t.getAttribute('aria-sort') && t.getAttribute('aria-sort') !== 'none').map((t) => `${t.textContent.replace(/[↓↑\s]/g, '')}:${t.getAttribute('aria-sort')}`))].join('|')); // each header once: Player Rankings also keeps a sticky copy
+    // Desktop header arrangement (2026-12-08): the view toggle (All / Scoring / ...) is first, before the Display / Sort by menus (the position toggle moved into the Filters panel, 2026-12-17).
+    const lefts = await page.evaluate(() => ({ view: document.querySelector('.panel-head.no-rule .segmented[aria-label="Stat group"] button')?.getBoundingClientRect().left, menus: document.querySelector('.ev-menus')?.getBoundingClientRect().left }));
+    if (lefts.view === undefined || (lefts.menus !== undefined && lefts.menus < lefts.view)) fail(`Player Rankings desktop controls: the view toggle is not first ${JSON.stringify(lefts)}`);
     const goalsTh = page.locator('.eval-table thead th.sortable', { hasText: /^\s*G\s*$/ }).first();
     if (await goalsTh.count()) {
       await goalsTh.click();
       const before = await sortedHeader();
-      if (!/^G:/.test(before)) fail(`My Players: sorting Goals did not register (${before})`);
-      await select.selectOption(current);
-      await page.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await page.waitForTimeout(500);
-      if ((await sortedHeader()) !== before) fail(`My Players lost its sort changing ${last} to ${current}: "${before}" became "${await sortedHeader()}"`);
-      await select.selectOption(last);
-      await page.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await page.waitForTimeout(500);
-      if ((await sortedHeader()) !== before) fail(`My Players lost its sort changing back to ${last}: "${before}" became "${await sortedHeader()}"`);
+      if (!/^G:/.test(before)) fail(`Player Rankings: sorting Goals did not register (${before})`);
+      // Wait for the season change itself, not for any table: the old season's table matches `.eval-table tbody tr` until the new one replaces it. Settled = the selector shows the new season, no
+      // loading placeholder is up, the table has rows, and that held on two checks 150 ms apart (so a placeholder that appears a moment later is caught).
+      const settled = async (season) => {
+        try {
+          await page.waitForFunction(
+            ([want, stamp]) => {
+              const w = window;
+              const ok = document.querySelector('#season-select')?.value === want && !document.querySelector('.empty') && document.querySelectorAll('.eval-table tbody tr').length > 0;
+              if (!ok) { w[stamp] = 0; return false; }
+              w[stamp] = w[stamp] || Date.now();
+              return Date.now() - w[stamp] >= 150;
+            },
+            [season, '__seasonSettledSince'],
+            { timeout: 30_000, polling: 50 },
+          );
+        } catch {
+          fail(`Player Rankings: the season change to ${season} never settled (selector, loading placeholder or table rows)\n${await sortDiagnostics()}`);
+        }
+      };
+      const sortDiagnostics = async () => {
+        const d = await page.evaluate(() => ({
+          selectedSeason: document.querySelector('#season-select')?.value,
+          placeholders: [...document.querySelectorAll('.empty')].map((e) => e.textContent.trim().slice(0, 80)),
+          tables: document.querySelectorAll('.eval-table').length,
+          rows: document.querySelectorAll('.eval-table tbody tr').length,
+          headers: [...document.querySelectorAll('.eval-table thead th')].map((t) => `${t.textContent.replace(/[↓↑\s]/g, '')}[${t.getAttribute('aria-sort') ?? '-'}]`).join(' '),
+          panelHtml: (document.querySelector('.eval-table')?.closest('section, .panel, main') ?? document.body).innerHTML.slice(0, 600),
+        }));
+        return `  selected season: ${d.selectedSeason}\n  loading placeholders: ${JSON.stringify(d.placeholders)}\n  tables: ${d.tables}, rows: ${d.rows}\n  headers: ${d.headers}\n  browser errors: ${browserErrors.length ? browserErrors.slice(-5).join(' | ') : 'none'}\n  DOM: ${d.panelHtml.replace(/\s+/g, ' ')}`;
+      };
+      await openFilters(page); await select.selectOption(current);
+      await settled(current);
+      if ((await sortedHeader()) !== before) fail(`Player Rankings lost its sort changing ${last} to ${current}: "${before}" became "${await sortedHeader()}"\n${await sortDiagnostics()}`);
+      await openFilters(page); await select.selectOption(last);
+      await settled(last);
+      if ((await sortedHeader()) !== before) fail(`Player Rankings lost its sort changing back to ${last}: "${before}" became "${await sortedHeader()}"\n${await sortDiagnostics()}`);
       for (let i = 0; i < 3 && (await sortedHeader()); i++) await page.locator('.eval-table thead th.sortable', { hasText: /^\s*G\s*$/ }).first().click();
-      console.log('my players sort OK: a sorted column and direction survive season changes both ways');
+      console.log('rankings sort OK: a sorted column and direction survive season changes both ways');
     }
   }
 
   // Back to the current season: its own benchmark options and choice, normalized values again.
-  await select.selectOption(current);
+  await openFilters(page); await select.selectOption(current);
   await page.locator('.bench-main', { hasText: /per 60 minutes/ }).waitFor({ timeout: 30_000 });
   if ((await options(benchSelect)).join('|') !== currentOptions.join('|')) fail(`current-season benchmark options changed: ${(await options(benchSelect)).join(', ')}`);
-  // The last thing chosen on a completed season (Per 60) carries back: Per 60 is supported in all of them. The earlier League max is replaced only because the user chose again.
+  // The last thing chosen on a completed season (Per 60) carries back: Per 60 is supported in all of them. The earlier League Max is replaced only because the user chose again.
   if ((await benchSelect.inputValue()) !== 'per-60') fail(`current-season benchmark is ${await benchSelect.inputValue()}; Per 60 chosen on a completed season should carry back`);
   await benchSelect.selectOption(currentBench);
   await page.locator('.bench-main', { hasText: /Normalized to\s*\d+ GP/ }).waitFor({ timeout: 30_000 });
@@ -410,6 +551,62 @@ async function checkHistoricalSeasons(rosterSaved) {
 }
 
 /** Brand (testing, 2026-11-30): the header lockup's symbol renders beside the name, and every icon link is served. */
+/** First-game reminder (2026-12-22): the header shows the first game's start in the viewer's own time zone, moves to tomorrow once it has started, and the header row fits at phone widths. Needs `start` times in the live schedule; before the first refresh that carries them the reminder must simply be absent. */
+async function checkFirstGameReminder() {
+  const games = live.games.filter((g) => typeof g.start === 'string');
+  if (games.length === 0) {
+    if (await page.getByTestId('first-game').count()) fail('the first-game reminder is shown although the live schedule has no start times');
+    console.log('first-game reminder: the live schedule has no start times yet, so it is hidden (as designed)');
+    return;
+  }
+  const bad = games.filter((g) => !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(g.start) || Number.isNaN(Date.parse(g.start)));
+  if (bad.length) fail(`${bad.length} live games have a malformed start time, e.g. ${bad[0].id} ${bad[0].start}`);
+  const tz = 'America/Los_Angeles';
+  const day = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
+  const fmt = (ms) => new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(ms));
+  const starts = games.map((g) => Date.parse(g.start)).sort((a, b) => a - b);
+  const mid = starts[Math.floor(starts.length / 2)];
+  const first = (d) => starts.find((ms) => day(ms) === d);
+  const d0 = day(mid);
+  const d1 = day(mid + 86_400_000 * (day(mid + 86_400_000) === d0 ? 2 : 1));
+  const f1 = first(d0), f2 = first(d1);
+  const expectToday = `First game today · ${fmt(f1)}`;
+  const expectAfter = f2 === undefined ? null : `First game tomorrow · ${fmt(f2)}`;
+  for (const [width, height] of [[1280, 900], [390, 800], [360, 740]]) {
+    const ctx = await browser.newContext({ viewport: { width, height }, timezoneId: tz, locale: 'en-US' });
+    const pg = await ctx.newPage();
+    await pg.clock.install({ time: f1 - 5 * 60_000 });
+    await pg.goto(`${base}#rankings`, { waitUntil: 'domcontentloaded' });
+    const el = pg.getByTestId('first-game');
+    await el.waitFor({ timeout: 30_000 });
+    // On phones the label and time stack and the "·" is hidden (CSS), so compare without it.
+    const t = (await el.innerText()).replace(/\s+/g, ' ').trim();
+    const same = (a, b) => a.replace(' · ', ' ') === b.replace(' · ', ' ');
+    if (!same(t, expectToday)) fail(`first-game reminder at ${width}px reads "${t}", expected "${expectToday}"`);
+    const geo = await pg.evaluate(() => {
+      const r = (e) => { const b = e.getBoundingClientRect(); return { l: b.left, r: b.right, t: b.top, b: b.bottom }; };
+      const brand = r(document.querySelector('.topbar .brand')), rem = r(document.querySelector('[data-testid="first-game"]')), top = r(document.querySelector('.topbar'));
+      const areas = [...document.querySelectorAll('.areas .area')].map((a) => ({ name: a.textContent.trim(), ...r(a) }));
+      const nav = document.querySelector('.areas');
+      return { brand, rem, top, areas, vw: window.innerWidth, docW: document.documentElement.scrollWidth, navScroll: nav.scrollWidth - nav.clientWidth };
+    });
+    if (geo.docW > geo.vw) fail(`first-game reminder at ${width}px: the page scrolls sideways (${geo.docW} > ${geo.vw})`);
+    if (geo.rem.t < geo.top.t - 1 || geo.rem.b > geo.brand.b + 12 || Math.abs((geo.rem.t + geo.rem.b) / 2 - (geo.brand.t + geo.brand.b) / 2) > 14) fail(`first-game reminder at ${width}px is not on the brand's header row: ${JSON.stringify({ brand: geo.brand, rem: geo.rem })}`);
+    if (geo.rem.l < geo.brand.r - 1 || geo.rem.r > geo.vw) fail(`first-game reminder at ${width}px overlaps the brand or leaves the screen: ${JSON.stringify({ brand: geo.brand, rem: geo.rem })}`);
+    // (the small amber needs-mark on Settings may overhang by 3px, so the scroll tolerance is 6px)
+    const clipped = geo.areas.filter((a) => a.l < 0 || a.r > geo.vw + 0.5);
+    if (clipped.length || geo.navScroll > 6) fail(`the product areas are clipped or scroll at ${width}px: ${JSON.stringify({ clipped, navScroll: geo.navScroll })}`);
+    if (geo.areas.length !== 6 || geo.areas[5].name.replace(/\s*[!]$/, '') !== 'Settings') fail(`unexpected product areas: ${geo.areas.map((a) => a.name)}`);
+    if (width === 1280) {
+      // Time passes without a reload: past the first start the reminder moves to tomorrow's first game (or disappears when tomorrow has none).
+      await pg.clock.runFor(10 * 60_000);
+      await pg.waitForFunction((exp) => { const e = document.querySelector('[data-testid="first-game"]'); return exp === null ? !e : !!e && e.textContent.replace(/\s+/g, ' ').trim().replace(' · ', ' ') === exp.replace(' · ', ' '); }, expectAfter, { timeout: 10_000 }).catch(() => fail(`first-game reminder did not update to ${expectAfter === null ? 'nothing' : `"${expectAfter}"`} after the first game started`));
+    }
+    await ctx.close();
+  }
+  console.log(`first-game reminder OK: "${expectToday}" in ${tz} on ${d0}, ${expectAfter === null ? 'hidden' : `"${expectAfter}"`} once it started (no reload); on the brand's row and all six product areas visible without scrolling at 1280, 390 and 360px; ${games.length} of ${live.games.length} games carry a start time`);
+}
+
 async function checkBrand() {
   const img = page.locator('.topbar .brand img');
   await until(async () => img.evaluate((e) => e.complete && e.naturalWidth > 0), 'header logo did not load');
@@ -418,7 +615,8 @@ async function checkBrand() {
   for (const [width, height] of [[390, 800], [1024, 800], [1280, 900]]) {
     await page.setViewportSize({ width, height });
     if (/Plan your next week|best moves for your team/.test(await page.locator('body').innerText())) fail(`the homepage tagline is visible at ${width}px`);
-    const header = (await page.locator('.topbar').innerText()).replace(/\s+/g, ' ').trim();
+    // The brand plus, when the schedule has start times, the first-game reminder (2026-12-22; checked in checkFirstGameReminder).
+    const header = (await page.locator('.topbar').innerText()).replace(/\s+/g, ' ').trim().replace(/ First game (today|tomorrow) (· )?\d{1,2}:\d{2} [AP]M$/, '');
     if (header !== 'Playoff Planner') fail(`header shows extra text at ${width}px: "${header}"`);
   }
   const icons = await page.locator('link[rel="icon"], link[rel="apple-touch-icon"]').evaluateAll((els) => els.map((e) => e.href));
@@ -511,12 +709,13 @@ try {
   if (!/NHL data/.test(chip)) fail(`unexpected data status: ${chip}`);
   console.log(`rankings OK: ${rows} teams; status "${chip.trim()}"`);
   await checkBrand();
+  await checkFirstGameReminder();
   // Grid tab (2026-11-24: the Schedule Grid has its own tab after Schedules).
   const order = (await page.locator('.planner-tabs .tab').allInnerTexts()).map((t) => t.replace(/\s*(\d+|!)$/, '').trim());
   if (order.join('|') !== 'Schedules|Grid|Lineup') fail(`Games Optimizer tab order: ${order.join(', ')}`);
-  // Four product areas (2026-12-03: Trade Lab is its own top-level destination, with no second row; 2026-12-07: My Team is Settings, last): Settings holds My Roster and League Settings.
+  // Six product areas (Teams added 2026-12-13 before Settings; Matchup Planner 2026-12-09; Trade Lab is its own top-level destination, with no second row): Teams holds My Team and Opponent Teams; Settings holds League Settings only (one page, no second row).
   const areaNames = (await page.locator('.areas .area').allInnerTexts()).map((t) => t.replace(/\s*!$/, '').replace(/\s+/g, ' ').trim());
-  if (areaNames.join('|') !== 'Games Optimizer|Stats Normalizer|Trade Lab|Settings') fail(`product areas: ${areaNames.join(', ')}`);
+  if (areaNames.join('|') !== 'Games Optimizer|Stats Normalizer|Matchup Planner|Trade Lab|Teams|Settings') fail(`product areas: ${areaNames.join(', ')}`);
   if (await page.locator('.settings-btn').count()) fail('the top-bar League Settings button is still shown');
   await page.getByRole('tab', { name: 'Grid', exact: true }).click();
   await page.locator('.sh-scroll .sgrid tbody tr').first().waitFor({ timeout: 30_000 });
@@ -577,26 +776,30 @@ try {
     await modes.filter({ hasText: 'Next Week' }).click();
     await areaBtn('Games Optimizer').click();
     await areaBtn('Stats Normalizer').click();
-    if (!page.url().endsWith('#evaluator') || (await cur()) !== 'Stats Normalizer') fail(`Stats Normalizer did not open (${page.url()})`);
-    await page.getByRole('tab', { name: 'Player Rankings', exact: true }).click();
+    if (!page.url().endsWith('#player-rankings') || (await cur()) !== 'Stats Normalizer') fail(`Stats Normalizer did not open on Player Rankings (${page.url()})`);
+    if ((await page.getByRole('tab', { name: 'My Players' }).count()) || (await page.locator('.planner-tabs .tab').count()) > 1) fail('the Stats Normalizer still offers a My Players destination');
     await areaBtn('Trade Lab').click();
     await areaBtn('Stats Normalizer').click();
     if (!page.url().endsWith('#player-rankings')) fail(`Stats Normalizer did not reopen on its last tab (${page.url()})`);
     await areaBtn('Games Optimizer').click();
     if ((await page.locator('.planner-tabs .tab').allInnerTexts()).map((t) => t.trim()).join('|') !== 'Schedules|Grid|Lineup') fail('Games Optimizer tabs changed');
-    console.log('primary navigation OK: Games Optimizer | Stats Normalizer | Trade Lab | Settings, default landing Games Optimizer, Trade Lab at #trades without a second row and with the period bar, areas reopen their last tab');
+    console.log('primary navigation OK: Games Optimizer | Stats Normalizer | Matchup Planner | Trade Lab | Teams | Settings, default landing Games Optimizer, Trade Lab at #trades without a second row and with the period bar, areas reopen their last tab');
   }
-  const myTeam = () => page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const myTeam = () => page.getByRole('button', { name: 'Teams', exact: true }).click();
   await myTeam();
-  const teamTabs = (await page.locator('.team-tabs .tab').allInnerTexts()).map((t) => t.replace(/\s*(\d+|!)$/, '').trim());
-  if (teamTabs.join('|') !== 'My Roster|League Settings') fail(`Settings tabs: ${teamTabs.join(', ')}`);
-  if (!(await page.getByRole('tab', { name: /^My Roster/ }).getAttribute('aria-selected')) || !page.url().endsWith('#roster')) fail('Settings did not open on My Roster (#roster)');
-  if (!(await page.getByLabel('Paste player names').isVisible())) fail('paste mode is not the default on the roster page');
+  // Teams is one page (2026-12-22): no second tab row, one Team selector with My Team first (then the saved Opponent Teams), opening on My Team at #roster.
+  if (await page.locator('.teams-tabs .tab').count()) fail('Teams still shows a second tab row');
+  if (!page.url().endsWith('#roster') || !/^My Team \(\d+ players?\)$/.test((await page.getByLabel('Team', { exact: true }).locator('option:checked').innerText()).trim())) fail('Teams did not open on My Team (#roster)');
+  // Roster input (2026-12-10): Search Players, Upload Image, Paste Roster, in that order, with Search Players the default.
+  if ((await page.getByRole('tab', { name: /Search Players|Upload Image|Paste Roster/ }).allInnerTexts()).map((t) => t.replace(/\s+/g, ' ').trim()).join('|') !== 'Search Players|Upload Image|Paste Roster') fail('the roster input toggle is not in the order Search Players, Upload Image, Paste Roster');
+  if ((await page.getByRole('tab', { name: 'Search Players' }).getAttribute('aria-selected')) !== 'true' || !(await page.getByLabel('Search players').first().isVisible())) fail('Search Players is not the default on the roster page');
   // Upload Image: the panel opens and the self-hosted OCR engine files are served (OCR itself isn't run here).
   await page.getByRole('tab', { name: 'Upload Image' }).click();
   if (!(await page.getByRole('button', { name: 'Choose Screenshots' }).isVisible())) fail('Upload Image panel did not open');
   // The privacy reassurance is visible text, not a hover tooltip (owner request 2026-11-30), so touch users see it too.
   if (!(await page.getByText('Screenshots are read on your device and never uploaded.', { exact: true }).isVisible())) fail('the screenshot privacy line is not visible');
+  if ((await page.getByRole('button', { name: 'Choose Screenshots' }).getAttribute('title')) !== null) fail('the Choose Screenshots button still repeats the privacy line as a tooltip');
+  { const empty = page.locator('.panel.empty'); if (await empty.count() && /Search above/.test(await empty.first().innerText()) && !/No players yet\s*Search above, paste your roster, or upload a screenshot from your league site\./.test((await empty.first().innerText()).replace(/\s+/g, ' '))) fail('the empty roster message is not the approved wording'); }
   // Retried: one dropped connection (ECONNRESET right after a Pages deploy, 2026-11-22) shouldn't fail the run.
   for (const f of ['worker.min.js', 'eng.traineddata.gz', 'tesseract-core-simd-lstm.wasm.js']) {
     let status = 'no response';
@@ -629,21 +832,25 @@ try {
   await collapse.click();
   console.log('roster entry OK: open after a search add, the chevron folds it, Add Players reopens it');
   // New users (2026-11-26) start with blank league settings: the League Settings tab (and My Team) keep
-  // their amber mark until the settings are complete; the My Roster mark clears once the roster has a player.
+  // their amber mark until the settings are complete; the My Team mark (Teams) clears once the roster has a player.
+  // 2026-12-13: the roster mark and count live on Teams, the league-settings mark on the Settings area button (Settings has a single page, so no tab row).
   const mark = (sel) => page.locator(`${sel} .needs-mark`).count();
-  const rosterTab = '.team-tabs .tab:has-text("My Roster")';
-  const settingsTab = '.team-tabs .tab:has-text("League Settings")';
-  const teamArea = '.areas .area:has-text("Settings")';
-  if ((await mark(rosterTab)) !== 0) fail('My Roster mark still shown with a player on the roster');
-  if ((await mark(settingsTab)) !== 1 || (await mark(teamArea)) !== 1) fail('League Settings / Settings mark missing while league settings are blank');
-  await page.getByRole('tab', { name: /^League Settings/ }).click();
+  const rosterTab = '.areas .area:has-text("Teams")'; // one Teams page: no tab row (2026-12-22)
+  const settingsTab = '.areas .area:has-text("Settings")';
+  const teamArea = '.areas .area:has-text("Teams")';
+  if ((await mark(rosterTab)) !== 0 || (await mark(teamArea)) !== 0) fail('My Team / Teams mark still shown with a player on the roster');
+  if ((await mark(settingsTab)) !== 1) fail('Settings mark missing while league settings are blank');
+  if ((await page.locator(teamArea).getAttribute('title')) || (await page.locator(rosterTab).getAttribute('title'))) fail('the Teams / My Team tooltips are set although the roster has a player');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  if (await page.locator('.settings-tabs .tab').count()) fail('Settings shows a second tab row');
+  const groups = (await page.locator('.settings-page h3.settings-group').allTextContents()).map((t) => t.trim());
+  if (groups.join('|') !== 'Required|Optional') fail(`League Settings groups: ${groups}`);
   if (!page.url().endsWith('#league-settings')) fail(`League Settings is not at #league-settings: ${page.url()}`);
   // 2026-12-01: the "!" says what is incomplete and where: tooltips name the blank fields, League Settings outlines them and lists them in a note,
   // and the roster (which has a player here) is a separate mark.
   const settingsHint = (await page.locator(settingsTab).getAttribute('title')) ?? '';
   if (!/League Settings is incomplete: .*Roster Size.*IR Slots.*slot counts.*Scoring Categories/.test(settingsHint)) fail(`League Settings tooltip does not name the incomplete fields: ${settingsHint}`);
-  if (/My Roster/.test(settingsHint) || (await page.locator(rosterTab).getAttribute('title'))) fail('the League Settings / My Roster tooltips are mixed up');
-  if (!/League Settings is incomplete/.test((await page.locator(teamArea).getAttribute('title')) ?? '')) fail('the Settings tooltip does not mention League Settings');
+  if (/My Team/.test(settingsHint)) fail('the Settings tooltip mentions the roster');
   const stillNeeded = (await page.locator('.needs-note > span').last().innerText()).trim();
   if (stillNeeded !== 'Still needed: Roster Size, IR Slots, Daily Lineup Slots, Scoring Categories. Press save to confirm.') fail(`League Settings note wording: ${stillNeeded}`);
   // One Save, in reach without scrolling (pinned to the bottom of the viewport), named for what it saves; the default playoff dates ask for a review (not an error).
@@ -658,29 +865,37 @@ try {
   if (outlinedAtFirst < 4 || !(await page.locator('#rs.needs-fill, #ir.needs-fill').count())) fail(`incomplete League Settings fields are not outlined (${outlinedAtFirst})`);
   await page.locator('#rs').fill('18');
   if ((await outlined()) >= outlinedAtFirst || (await page.locator('#rs.needs-fill').count())) fail('an outlined field stays outlined after it is filled in');
-  // Discard changes restores the saved (blank) values.
+  // Discard Changes restores the saved (blank) values.
   await page.locator('#rs').fill('18');
-  await page.getByRole('button', { name: 'Discard changes' }).click();
-  if ((await page.locator('#rs').inputValue()) !== '') fail('Discard changes did not restore the saved roster size');
+  await page.getByRole('button', { name: 'Discard Changes' }).click();
+  if ((await page.locator('#rs').inputValue()) !== '') fail('Discard Changes did not restore the saved roster size');
   // Leaving with unsaved edits asks; Cancel keeps the page and the edits.
   await page.locator('#rs').fill('18');
-  dismissNextDialog = true;
-  await page.getByRole('tab', { name: /^My Roster/ }).click();
-  if (dialogs.at(-1) !== 'Discard your unsaved league settings changes?') fail(`unsaved-changes prompt: ${JSON.stringify(dialogs.at(-1))}`);
-  if ((await page.getByRole('tab', { name: /^League Settings/ }).getAttribute('aria-selected')) !== 'true' || (await page.locator('#rs').inputValue()) !== '18') fail('cancelling the unsaved-changes prompt did not keep League Settings and its edits');
+  const natives = dialogs.length;
+  const leaving = page.getByRole('alertdialog');
+  await page.getByRole('button', { name: 'Teams', exact: true }).click();
+  if (!(await leaving.innerText()).includes('Your league settings changes have not been saved.') || dialogs.length !== natives) fail('leaving unsaved League Settings does not show the app’s own question');
+  await leaving.getByRole('button', { name: 'Cancel', exact: true }).click();
+  if (!page.url().endsWith('#league-settings') || (await page.locator('#rs').inputValue()) !== '18') fail('cancelling the unsaved-changes prompt did not keep League Settings and its edits');
   // Save keeps the user on the page and clears the marks.
   await page.getByRole('button', { name: 'Restore Defaults' }).click();
   await page.getByRole('button', { name: 'Save' }).click();
-  if ((await mark(settingsTab)) !== 0 || (await mark(teamArea)) !== 0) fail('League Settings / Settings mark still shown after completing league settings');
+  if ((await mark(settingsTab)) !== 0) fail('League Settings / Settings mark still shown after completing league settings');
   if (await page.locator('.review-note, .review-badge').count()) fail('the playoff review prompt stays after Save confirmed the settings');
-  if ((await page.locator('.needs-note').count()) || (await outlined()) || (await page.locator(settingsTab).getAttribute('title')) || (await page.locator(teamArea).getAttribute('title'))) fail('League Settings still shows an incomplete note, outline or tooltip once complete');
+  if ((await page.locator('.needs-note').count()) || (await outlined()) || (await page.locator(settingsTab).getAttribute('title'))) fail('League Settings still shows an incomplete note, outline or tooltip once complete');
   // Confirming the prompt discards the edits and navigates.
   await page.locator('#ir').fill('5');
-  await page.getByRole('tab', { name: /^My Roster/ }).click();
-  if ((await page.getByRole('tab', { name: /^My Roster/ }).getAttribute('aria-selected')) !== 'true') fail('confirming the unsaved-changes prompt did not navigate');
-  await page.getByRole('tab', { name: /^League Settings/ }).click();
+  await page.getByRole('button', { name: 'Teams', exact: true }).click();
+  await leaving.getByRole('button', { name: 'Discard', exact: true }).click();
+  if (!page.url().endsWith('#roster') || !(await page.getByLabel('Team', { exact: true }).isVisible())) fail('confirming the unsaved-changes prompt did not navigate');
+  // Teams (real page): Add Team opens the New team form, the selector lists My Team first, and the old #opponent-teams link opens the same page.
+  if ((await page.getByText(/Coming soon/).count()) > 0 || !(await page.getByRole('button', { name: 'Add Team' }).isVisible())) fail('Teams is missing its Add Team button (or still shows the placeholder)');
+  await page.goto(`${base}#opponent-teams`, { waitUntil: 'domcontentloaded' });
+  if (!(await page.getByLabel('Team', { exact: true }).isVisible({ timeout: 10_000 }))) fail('the old #opponent-teams link does not open Teams');
+  await page.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
   if ((await page.locator('#ir').inputValue()) !== '2') fail('confirming the unsaved-changes prompt did not discard the edits');
-  console.log('my team OK: My Roster and League Settings tabs, independent marks, Save, Discard changes and the unsaved-changes prompt');
+  console.log('teams and settings OK: Teams (one selector: My Team, Opponent Teams) and Settings (League Settings, Required/Optional), independent marks, Save, Discard Changes and the unsaved-changes prompt');
   await page.getByRole('button', { name: 'Games Optimizer', exact: true }).click();
   await page.getByRole('tab', { name: 'Lineup' }).click();
   const heading = await page.locator('.panel-head h2').first().innerText();
@@ -706,7 +921,7 @@ try {
   await page.locator('.panel-head h2', { hasText: /of \d+ scheduled games fit your lineup/ }).first().waitFor({ timeout: 30_000 });
   await myTeam();
   // The Roster box no longer shows "Roster N/limit" (2026-11-26): the restored player itself is the check.
-  if (!(await page.locator('.roster-table', { hasText: 'Connor McDavid' }).count())) fail('roster not restored after reload');
+  if (!(await page.locator('.roster-list', { hasText: 'Connor McDavid' }).count())) fail('roster not restored after reload');
   console.log('persistence OK');
 
   // Player Evaluator: loads the published skater stats on opening, reads the saved roster and
@@ -715,42 +930,53 @@ try {
   // Two product areas; each shows only its own destinations.
   await page.getByRole('button', { name: 'Stats Normalizer', exact: true }).click();
   if (await page.getByRole('tab', { name: 'Lineup' }).count()) fail('Playoff Planner destinations still shown in Player Evaluator');
-  await page.getByRole('tab', { name: 'My Players' }).click();
   await page.locator('.eval-table tbody tr', { hasText: 'Connor McDavid' }).waitFor({ timeout: 30_000 });
   // No subtitle under either page title (owner request 2026-11-30).
-  if (await page.locator('.eval-head p').count()) fail('My Players still shows a subtitle');
+  if (await page.locator('.eval-head p').count()) fail('Player Rankings still shows a subtitle');
   const bench = (await page.locator('.bench-main').innerText()).replace(/\s+/g, ' ');
   if (!/Normalized to \d+ GP/.test(bench)) fail(`evaluator benchmark unexpected: ${bench}`);
   if ((await page.evaluate((k) => localStorage.getItem(k), siteKey)) !== rosterSaved) fail('Player Evaluator changed the saved roster');
-  // 2026-11-30: Stat Display sits directly above Sort by; My Players has Player Rankings' position and Min GP filters and keeps Compare a player.
+  // 2026-11-30: Stat Display sits directly above Sort by; Player Rankings has the position filter, the Filters panel and Compare a player.
+  if ((await page.getByRole('button', { name: /^Filters/ }).getAttribute('aria-expanded')) !== 'false') fail('Player Rankings Filters panel does not start collapsed');
   const menuLabels = (await page.locator('.ev-menus .sort-basis-label').allInnerTexts()).join('|');
-  if (menuLabels !== 'Display:|Sort by:') fail(`Stat Display / Sort by menus: ${menuLabels}`);
-  if ((await page.locator('.rank-controls [aria-label="Position"] button').allInnerTexts()).join(',') !== 'All,C,LW,RW,D,G') fail('My Players position filters are not All, C, LW, RW, D, G');
-  if ((await page.locator('.rank-controls .min-gp input').inputValue()) !== '0') fail('My Players Min GP does not default to 0 (the whole roster)');
-  if (!(await page.getByPlaceholder(/Compare a player/i).count())) fail('My Players lost Compare a player');
+  if (menuLabels !== 'Display:|Sort and Filter by:') fail(`Stat Display / Sort by menus: ${menuLabels}`);
+  if ((await (await openFilters(page)).locator('.filters-body [aria-label=\"Position\"] button').allInnerTexts()).join(',') !== 'All,C,LW,RW,D,G') fail('Player Rankings position filters are not All, C, LW, RW, D, G');
+  // Min GP was replaced by statistical conditions (2026-12-17): none by default, so the whole roster shows; the Filters panel starts collapsed.
+  if (await page.getByLabel(/^Condition \d+: value$/).count()) fail('Player Rankings has a statistical condition by default (every player should show)');
+  if (!(await page.getByPlaceholder(/Compare a player/i).count())) fail('Player Rankings lost Compare a player');
   const pickDisplay = async (mode) => {
     await page.getByRole('button', { name: /^Stat display/ }).click();
     await page.getByRole('menuitemradio', { name: mode, exact: true }).click();
   };
   const secondary = () => page.locator('.eval-table tbody .ev-actual').count();
-  if ((await page.getByRole('button', { name: 'Stat display: Regular + Normalized Stats' }).count()) !== 1) fail('Stat Display does not default to Regular + Normalized Stats');
-  if ((await secondary()) === 0) fail('Regular + Normalized Stats shows no actual values');
+  if ((await page.getByRole('button', { name: 'Stat display: Normalized + Regular Stats' }).count()) !== 1) fail('Stat Display does not default to Normalized + Regular Stats');
+  if ((await secondary()) === 0) fail('Normalized + Regular Stats shows no actual values');
+  // 2026-12-24: the key sits right of the Display menu on its row (PP-009, 2026-12-28: beneath it on phones), only while both values show, and never widens the page; the menu's text is one line.
+  const key = page.locator('.ev-menus .ev-key');
+  const deskSize = page.viewportSize();
+  for (const width of [deskSize.width, 390, 360]) {
+    await page.setViewportSize({ width, height: 800 });
+    const k = await page.evaluate(() => { const e = document.querySelector('.ev-key'), r = e.getBoundingClientRect(), b = document.querySelector('.ev-display .sort-basis-btn').getBoundingClientRect(), c = document.querySelectorAll('.ev-menus .sort-basis-btn')[1].getBoundingClientRect(); return { text: e.textContent, right: innerWidth <= 600 || r.left >= b.right, row: innerWidth <= 600 ? r.top >= b.bottom : r.top >= b.top - 2 && r.bottom <= b.bottom + 2, short: b.height <= 40, line: (() => { const t = document.createRange(); t.selectNodeContents(document.querySelector('.ev-display .sort-basis-btn').firstChild); return t.getClientRects().length === 1; })(), fits: r.right <= innerWidth && e.scrollWidth <= e.clientWidth + 1, next: c.top >= Math.max(b.bottom, innerWidth <= 600 ? r.bottom : 0), wide: document.documentElement.scrollWidth - innerWidth }; });
+    if (k.text !== 'Bold = Normalized · Unbolded = Actual' || !k.right || !k.row || !k.short || !k.line || !k.fits || !k.next || k.wide > 1) fail(`the bold / unbolded key is misplaced at ${width}px: ${JSON.stringify(k)}`);
+  }
+  await page.setViewportSize(deskSize);
   const rost = () => page.locator('.eval-table thead th', { hasText: '%ROST' }).count();
   await pickDisplay('Normalized Stats Only');
   if ((await secondary()) !== 0 || (await page.locator('.eval-table tbody .ev-cell b').count()) === 0) fail('Normalized Stats Only still shows actual values');
   if ((await rost()) === 0) fail('%ROST is not shown with Normalized Stats Only');
+  if (await key.count()) fail('the bold / unbolded key shows with Normalized Stats Only');
   await pickDisplay('Regular Stats Only');
   if ((await secondary()) !== 0 || (await page.locator('.eval-table tbody .ev-raw b').count()) === 0) fail('Regular Stats Only does not show the actual values alone');
   if ((await rost()) === 0) fail('%ROST is not shown with Regular Stats Only');
-  await pickDisplay('Regular + Normalized Stats');
-  if ((await rost()) === 0) fail('%ROST is not shown with Regular + Normalized Stats');
+  if (await key.count()) fail('the bold / unbolded key shows with Regular Stats Only');
+  await pickDisplay('Normalized + Regular Stats');
+  if ((await rost()) === 0) fail('%ROST is not shown with Normalized + Regular Stats');
   // The info tip that was beside "Normalized to N GP" was removed (2026-11-30): the Stat Display labels explain themselves.
   if (await page.getByRole('button', { name: 'About normalized stats and the Player Rater' }).count()) fail('the removed Normalized info tip is back');
   if (await page.locator('.bench .info-btn').count()) fail('an info tip is shown in the benchmark bar');
-  await page.getByRole('tab', { name: 'Player Rankings' }).click();
-  await page.locator('.rank-table tbody tr.roster-row', { hasText: 'Connor McDavid' }).waitFor({ timeout: 30_000 });
+  await page.locator('.rank-table tbody tr.roster-row', { hasText: 'Connor McDavid' }).first().waitFor({ timeout: 30_000 });
   if ((await page.evaluate((k) => localStorage.getItem(k), siteKey)) !== rosterSaved) fail('Player Rankings changed the saved roster');
-  if ((await page.locator('.ev-menus .sort-basis-label').allInnerTexts()).join('|') !== 'Display:|Sort by:') fail('Player Rankings lost Stat Display / Sort by');
+  if ((await page.locator('.ev-menus .sort-basis-label').allInnerTexts()).join('|') !== 'Display:|Sort and Filter by:') fail('Player Rankings lost Stat Display / Sort by');
   console.log(`evaluator OK: "${bench.trim()}"; Player Rankings lists the roster player, shaded`);
   // Player Rater (2026-11-29): the Research group shows PR7, PR15, PR30, PR, POS RK (2026-12-02), %ROST in that order, with
   // ratings for the roster player, and the G filter lists goalies with a PR.
@@ -768,21 +994,22 @@ try {
     await page.getByRole('menuitemradio', { name: mode, exact: true }).click();
     return (await page.locator('.rank-table tbody tr', { hasText: 'Connor McDavid' }).first().locator('td').allInnerTexts()).map((t) => t.replace(/\s+/g, ' ').trim());
   };
-  const regularR = await mcRaterCells('Regular Stats Only');
+  // Normalized Only first: Regular Only then returns Sort by to Regular, and Both keeps it (owner decision 2026-12-17), so the defaults below still hold.
   const normalizedR = await mcRaterCells('Normalized Stats Only');
-  const bothR = await mcRaterCells('Regular + Normalized Stats');
+  const regularR = await mcRaterCells('Regular Stats Only');
+  const bothR = await mcRaterCells('Normalized + Regular Stats');
   const ratingAt = ['PR7', 'PR15', 'PR30', 'PR'].map((h) => raterHeads.indexOf(h) - 1); // the Player cell is a th, so td index = header index - 1
   const num = /^-?\d+\.\d\d$/;
   if (!ratingAt.every((i) => i >= 0 && num.test(regularR[i]) && num.test(normalizedR[i]))) fail(`PR7/PR15/PR30/PR are not single numbers in Regular / Normalized Stats Only: ${regularR} | ${normalizedR}`);
   if (ratingAt.every((i) => regularR[i] === normalizedR[i])) fail('the normalized Player Rater values equal the regular ones');
-  if (!ratingAt.every((i) => bothR[i] === `${normalizedR[i]} ${regularR[i]}`)) fail(`Regular + Normalized Stats is not normalized over regular: ${bothR}`);
+  if (!ratingAt.every((i) => bothR[i] === `${normalizedR[i]} ${regularR[i]}`)) fail(`Normalized + Regular Stats is not normalized over regular: ${bothR}`);
   const rostAt = raterHeads.indexOf('%ROST') - 1;
   if (![regularR, normalizedR, bothR].every((c) => /%$/.test(c[rostAt]))) fail('%ROST is missing in a Stat Display mode');
   console.log(`normalized player rater OK: McDavid regular ${ratingAt.map((i) => regularR[i]).join(' / ')}, normalized ${ratingAt.map((i) => normalizedR[i]).join(' / ')} (PR7 / PR15 / PR30 / PR); %ROST in all modes`);
-  await page.getByRole('button', { name: 'G', exact: true }).click();
+  await onlyPosition(page, 'G');
   await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
   if ((await page.locator('.rank-table tbody tr').count()) < 20) fail('Player Rankings G lists too few goalies');
-  await page.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
+  await onlyPosition(page, 'All');
   // Sort by (2026-12-01 fix): in the All table (skaters + goalies) clicking PR7 / PR15 / PR30 / PR sorts by the regular rating under
   // Regular Stats and by the normalized rating under Normalized Stats. Stat Display is set to match so the shown column is the sort value.
   const pickMenu = async (menu, item) => {
@@ -804,9 +1031,9 @@ try {
     return v;
   };
   const monotone = (v, dir) => v.every((x, i) => i === 0 || (dir === 'desc' ? v[i - 1] >= x : v[i - 1] <= x));
-  // Defaults (2026-12-02, owner request): Display is Regular + Normalized Stats and Sort by is REGULAR Stats, so the default order of every table is the regular PR; the cells still show the normalized value bold on top.
+  // Defaults (2026-12-02, owner request): Display is Normalized + Regular Stats and Sort by is REGULAR Stats, so the default order of every table is the regular PR; the cells still show the normalized value bold on top.
   // Display only changes the order in one case, Normalized Stats Only (checked below); presentation never depends on the sort.
-  if ((await page.getByRole('button', { name: 'Stat display: Regular + Normalized Stats' }).count()) !== 1 || (await page.getByRole('button', { name: 'Sort columns by: Regular Stats' }).count()) !== 1) fail('Player Rankings does not default to Display: Regular + Normalized Stats and Sort by: Regular Stats');
+  if ((await page.getByRole('button', { name: 'Stat display: Normalized + Regular Stats' }).count()) !== 1 || (await page.getByRole('button', { name: 'Sort and Filter by: Regular Stats' }).count()) !== 1) fail('Player Rankings does not default to Display: Normalized + Regular Stats and Sort by: Regular Stats');
   const prAt = (await page.locator('.rank-table .sh-under th').allTextContents()).map((t) => t.replace(/[↓↑\s]/g, '')).indexOf('PR') - 1;
   const topNames = () => page.locator('.rank-table tbody:not(.pinned-rows) tr th .ev-name > span:first-child').evaluateAll((e) => e.slice(0, 12).map((x) => x.textContent).join('|'));
   const prCells = () => page.locator('.rank-table tbody:not(.pinned-rows) tr').evaluateAll((trs, i) => trs.slice(0, 12).map((tr) => { const td = tr.querySelectorAll('td')[i]; return [parseFloat((td.querySelector('b') ?? td).textContent), parseFloat((td.querySelector('span') ?? td).textContent)]; }), prAt);
@@ -819,7 +1046,7 @@ try {
     return page.locator('.rank-table tbody:not(.pinned-rows) tr').evaluateAll((trs, i) => trs.slice(0, 15).map((tr) => { const td = tr.querySelectorAll('td')[i]; return parseFloat((td.querySelector('span') ?? td.querySelector('b') ?? td).textContent); }), at);
   };
   for (const pos of ['C', 'LW', 'RW', 'D', 'G', 'All']) {
-    await page.locator('[aria-label="Position"]').getByRole('button', { name: pos, exact: true }).click();
+    await onlyPosition(page, pos);
     await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
     const v = await prOrder();
     if (v.length < 5 || !v.every((x, i) => Number.isFinite(x) && (i === 0 || v[i - 1] >= x))) fail(`the default order of ${pos} is not the regular Player Rater, highest first: ${v}`);
@@ -829,11 +1056,12 @@ try {
   // Goalie statistics belong to Stats = All only, after the skater statistics and before Research; GP sorts both ways (owner decisions 2026-12-06).
   {
     const heads = async () => (await page.locator('.rank-table .sh-under th').allTextContents()).map((t) => t.replace(/[↓↑\s]/g, '')).filter(Boolean);
-    const pos = (name) => page.locator('[aria-label="Position"]').getByRole('button', { name, exact: true });
+    await openFilters(page);
+    const pos = (name) => page.locator('.filters-body [aria-label="Position"]').getByRole('button', { name, exact: true });
     const grp = (name) => page.locator('[aria-label="Stat group"]').getByRole('button', { name, exact: true });
     const GOALIE = ['GS', 'W', 'L', 'OTL', 'SO', 'SV', 'GA', 'GAA', 'SV%'];
     for (const p of ['All', 'C', 'G']) {
-      await pos(p).click();
+      await onlyPosition(page, p);
       await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
       for (const g of ['All', 'Scoring', 'Peripherals', 'Research']) {
         if (!(await grp(g).count())) continue;
@@ -868,7 +1096,7 @@ try {
       }
       if (seen.size < 2) fail(`Position ${p}: GP did not sort both ways`);
     }
-    await pos('All').click();
+    await onlyPosition(page, 'All');
     console.log('goalie statistics OK: only under Stats = All, between the skater statistics and Research, in All and G; GP sorts ascending and descending in All, C and G');
   }
   // Per 60 benchmark (2026-12-06): offered on Player Rankings; the primary value is actual / (GP x average TOI) x 60 and the smaller number is the actual season total.
@@ -878,7 +1106,7 @@ try {
     await bench.selectOption('per-60');
     await page.waitForTimeout(500);
     if (!/per 60 minutes/.test(await page.locator('.bench-value').innerText())) fail('the Per 60 benchmark does not say "per 60 minutes"');
-    await page.locator('[aria-label="Position"]').getByRole('button', { name: 'C', exact: true }).click();
+    await onlyPosition(page, 'C');
     await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
     const hs = (await page.locator('.rank-table .sh-under th').allTextContents()).map((t) => t.replace(/[↓↑\s]/g, ''));
     const gAt = hs.indexOf('G') - 1;
@@ -888,63 +1116,131 @@ try {
     if (cells.length < 5 || cells.some((c) => !Number.isFinite(c.primary) || !Number.isInteger(c.actual))) fail('Per 60: the primary value or the actual total is not shown for every row');
     const withGoals = cells.filter((c) => c.actual > 0);
     if (!withGoals.length || withGoals.some((c) => c.primary <= 0)) fail('Per 60: a player with goals shows no Per 60 value');
-    // My Players offers the same option and keeps the selection when switching views (2026-12-06): Per 60 primary, actual total beneath.
-    await page.getByRole('tab', { name: 'My Players' }).click();
-    const mcd = page.locator('.eval-table tbody tr', { hasText: 'Connor McDavid' });
-    await mcd.waitFor({ timeout: 30_000 });
-    if ((await bench.inputValue()) !== 'per-60') fail(`My Players shows benchmark ${await bench.inputValue()}, not the Per 60 chosen on Player Rankings`);
-    if (!/per 60 minutes/.test(await page.locator('.bench-value').innerText())) fail('My Players: the Per 60 banner is missing');
-    const mh = (await page.locator('.eval-table thead th').allTextContents()).map((t) => t.replace(/[↓↑\s]/g, '')).filter(Boolean);
-    const mg = mh.indexOf('G') - 1;
-    const goalsCell = mcd.locator('td').nth(mg);
-    const primary = parseFloat(await goalsCell.locator('b').innerText());
-    const actual = parseFloat(await goalsCell.locator('.ev-actual').innerText());
-    if (!(actual > 0 && Number.isInteger(actual) && primary > 0 && primary !== actual)) fail(`My Players Per 60: McDavid goals show ${primary} over ${actual}`);
     const groupOrder = async (where) => {
       const names = (await page.locator('[aria-label="Stat group"] button').allTextContents()).map((t) => t.trim());
       const want = ['All', 'Scoring', 'Peripherals', 'Rates', 'Research'];
       if (names[0] !== 'All' || names.join() !== want.filter((n) => names.includes(n)).join()) fail(`${where}: the Stats group order is ${names.join(' | ')}, not All first then Scoring | Peripherals | Rates | Research`);
     };
-    await groupOrder('My Players');
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
-    if ((await bench.inputValue()) !== 'per-60') fail('Player Rankings lost the Per 60 benchmark after visiting My Players');
+    if ((await bench.inputValue()) !== 'per-60') fail('Player Rankings lost the Per 60 benchmark');
     await groupOrder('Player Rankings');
-    console.log('stat group order OK: All | Scoring | Peripherals | Rates | Research on Player Rankings and My Players');
-    await page.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
+    console.log('stat group order OK: All | Scoring | Peripherals | Rates | Research on Player Rankings');
+    await onlyPosition(page, 'All');
     await bench.selectOption('league-max');
     await page.waitForTimeout(300);
-    console.log('per 60 OK: offered on Player Rankings and My Players (kept when switching), banner "per 60 minutes", primary Per 60 value with the actual season total beneath');
+    console.log('per 60 OK: offered on Player Rankings, banner "per 60 minutes", primary Per 60 value with the actual season total beneath');
+  }
+  // Stats Normalizer windows (2026-12-10): Last X Days and Custom Range sit at the bottom of the Season selector for the current season only, are served by ONE request for the combined
+  // season game file (not one per player), match the latest complete night, and leave the Player Rater columns out. Completed seasons never offer them.
+  {
+    const seasonSel = page.locator('#season-select');
+    const seasonOpts = await seasonSel.locator('option').evaluateAll((os) => os.map((o) => [o.value, o.textContent]));
+    if (seasonOpts.slice(-2).map((o) => o[1]).join('|') !== 'Last X Days|Custom Range') fail(`Normalizer Season options end ${JSON.stringify(seasonOpts.slice(-2))}, not Last X Days|Custom Range`);
+    const currentSeason = seasonOpts[0][0];
+    const requests = [];
+    const onRequest = (r) => { if (/\/data\/(gamelogs\/\d+|season-games)\.json/.test(r.url())) requests.push(r.url().replace(/^.*\/data\//, '')); };
+    page.on('request', onRequest);
+    const gpColumn = () => page.evaluate(() => {
+      const t = [...document.querySelectorAll('.evaluator table')].find((x) => x.querySelector('tbody tr'));
+      const at = [...t.querySelectorAll('thead th')].findIndex((h) => /^GP/.test(h.textContent.trim()));
+      return { head: [...t.querySelectorAll('thead th')].map((h) => h.textContent.trim()), gp: [...t.querySelectorAll('tbody tr')].map((r) => Number(r.querySelectorAll('th,td')[at]?.textContent)).filter(Number.isFinite) };
+    });
+    await openFilters(page); await seasonSel.selectOption('window:days');
+    await page.waitForFunction(() => document.querySelector('.evaluator tbody tr') && !/Loading game/.test(document.querySelector('.evaluator')?.textContent ?? ''), null, { timeout: 30_000 });
+    const cold = await gpColumn();
+    const seasonFiles = requests.filter((r) => r.startsWith('season-games')).length;
+    const logFiles = requests.filter((r) => r.startsWith('gamelogs/')).length;
+    if (seasonFiles < 1 || seasonFiles > 2 || logFiles > 0) fail(`Normalizer window: ${seasonFiles} combined-file and ${logFiles} per-player requests (expected one combined file, no per-player logs)`);
+    if (await page.getByText(/combined season game file isn.t available/).count()) fail('Normalizer window: fell back to per-player logs on the deployed site');
+    if (!cold.gp.length || Math.max(...cold.gp) > 30) fail(`Normalizer Last 30 days: games played up to ${Math.max(...cold.gp)}`);
+    if (cold.head.some((h) => /^PR(7|15|30)?$|ROST/.test(h))) fail(`Normalizer window shows season-level Player Rater columns ${cold.head.filter((h) => /PR|ROST/.test(h))}`);
+    if ((await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)) > 1) fail('Normalizer window: the page scrolls sideways');
+    await page.getByLabel('Last X Days: number of days').fill('7');
+    await page.waitForTimeout(600);
+    const seven = await gpColumn();
+    if (!seven.gp.length || Math.max(...seven.gp) > 7) fail(`Normalizer Last 7 days: games played up to ${Math.max(...seven.gp)}`);
+    // Goalies in a window (2026-12-10): their own played games, no Player Rater columns. Selected goalie categories only; GP at most 7 over 7 days; SV% a three-decimal figure.
+    {
+      const posG = page.locator('[role=group][aria-label=Position] button', { hasText: /^G$/ });
+      if (!(await posG.count())) fail('Normalizer window: no G position filter, so no goalies in the window');
+      else {
+        await posG.click();
+        await page.waitForFunction(() => [...document.querySelectorAll('.evaluator table')].some((t) => t.querySelector('tbody tr')), null, { timeout: 10_000 }).catch(() => {});
+        const goalies = await page.evaluate(() => {
+          const t = [...document.querySelectorAll('.evaluator table')].find((x) => x.querySelector('tbody tr'));
+          const head = [...t.querySelectorAll('thead th')].map((h) => h.textContent.trim());
+          const rows = [...t.querySelectorAll('tbody tr')].map((r) => Object.fromEntries([...r.querySelectorAll('th,td')].map((c, i) => [head[i], c.textContent.trim()])));
+          return { head, rows };
+        });
+        if (!goalies.rows.length) fail('Normalizer Last 7 days: no goalies listed');
+        if (goalies.head.some((h) => /^PR(7|15|30)?$|ROST/.test(h))) fail(`Normalizer goalie window shows Player Rater columns ${goalies.head}`);
+        const gps = goalies.rows.map((r) => Number(r.GP));
+        if (gps.some((n) => !(n >= 1 && n <= 7))) fail(`Normalizer goalies over 7 days: GP ${gps.join(',')}`);
+        if (goalies.head.includes('SV%') && goalies.rows.some((r) => r['SV%'] !== '—' && !/^\.?\d{3}$|^1\.000$/.test(r['SV%']))) fail('Normalizer goalie SV% is not a three-decimal figure');
+        if (goalies.head.includes('GAA') && goalies.rows.some((r) => r.GAA !== '—' && !/^\d+\.\d\d$/.test(r.GAA))) fail('Normalizer goalie GAA is not a two-decimal figure');
+        console.log(`normalizer goalie window OK: ${goalies.rows.length} goalies over the last 7 days, GP ${Math.min(...gps)}-${Math.max(...gps)}, no Player Rater columns`);
+        await page.locator('[role=group][aria-label=Position] button', { hasText: /^All$/ }).click();
+      }
+    }
+    await openFilters(page); await seasonSel.selectOption('window:range');
+    const from = page.getByLabel('Custom Range: from date'), to = page.getByLabel('Custom Range: to date');
+    await from.waitFor({ timeout: 10_000 });
+    const maxTo = await to.getAttribute('max');
+    await to.fill('2999-01-01');
+    await page.waitForTimeout(300);
+    if (!(await page.getByText(/Stats run through/).count())) fail('Normalizer Custom Range: a future end date was accepted');
+    if (await page.getByText(/Stats run through \d{4}-\d{2}-\d{2}/).count()) fail('Normalizer Custom Range: the message shows a raw ISO date instead of the short date');
+    await to.fill(maxTo);
+    await from.fill(maxTo);
+    await page.waitForFunction(() => document.querySelector('.evaluator tbody tr'), null, { timeout: 10_000 }).catch(() => {});
+    const one = await gpColumn().catch(() => ({ gp: [] }));
+    if (one.gp.length && Math.max(...one.gp) !== 1) fail(`Normalizer Custom Range of one night: games played up to ${Math.max(...one.gp)}`);
+    page.off('request', onRequest);
+    // A completed season hides them without switching away from it.
+    await openFilters(page); await seasonSel.selectOption(seasonOpts.find((o) => o[0] !== currentSeason && /^\d{8}$/.test(o[0]))[0]);
+    await page.waitForFunction(() => document.querySelector('.evaluator tbody tr'), null, { timeout: 30_000 });
+    if ((await seasonSel.locator('option').allTextContents()).some((t) => /Last X Days|Custom Range/.test(t))) fail('a completed season still offers Last X Days / Custom Range');
+    await openFilters(page); await seasonSel.selectOption(currentSeason);
+    await page.waitForFunction(() => document.querySelector('.evaluator tbody tr'), null, { timeout: 30_000 });
+    console.log(`normalizer windows OK: Last X Days and Custom Range at the bottom of the current season's selector, served by the combined season game file (${seasonFiles} request, ${logFiles} per-player), ${cold.gp.length} players, max GP ${Math.max(...cold.gp)} over 30 days and ${Math.max(...seven.gp)} over 7, future end date refused, hidden for a completed season`);
   }
   const defaultNames = await topNames();
   await page.getByRole('button', { name: /^Stat display/ }).click();
   await page.getByRole('menuitemradio', { name: 'Regular Stats Only', exact: true }).click();
   if ((await topNames()) !== defaultNames) fail('changing Stat Display changed the order');
   await page.getByRole('button', { name: /^Stat display/ }).click();
-  await page.getByRole('menuitemradio', { name: 'Regular + Normalized Stats', exact: true }).click();
-  await page.getByRole('button', { name: /^Sort columns by/ }).click();
+  await page.getByRole('menuitemradio', { name: 'Normalized + Regular Stats', exact: true }).click();
+  await page.getByRole('button', { name: /^Sort and Filter by/ }).click();
   await page.getByRole('menuitemradio', { name: 'Normalized Stats', exact: true }).click();
   if ((await topNames()) === defaultNames) fail('switching Sort by to Normalized Stats did not change the default order');
-  await page.getByRole('button', { name: /^Sort columns by/ }).click();
+  await page.getByRole('button', { name: /^Sort and Filter by/ }).click();
   await page.getByRole('menuitemradio', { name: 'Regular Stats', exact: true }).click();
   if ((await topNames()) !== defaultNames) fail('returning Sort by to Regular Stats did not restore the default order');
-  // Normalized Stats Only sorts by the normalized stats; leaving it returns to the regular default (a basis picked by hand is kept).
+  // Display and Sort by (owner decision 2026-12-17): Normalized Stats Only sets Sort by to Normalized Stats, Normalized + Regular Stats keeps it, Regular Stats Only sets Regular.
   await page.getByRole('button', { name: /^Stat display/ }).click();
   await page.getByRole('menuitemradio', { name: 'Normalized Stats Only', exact: true }).click();
   await page.waitForTimeout(300);
-  if ((await page.getByRole('button', { name: 'Sort columns by: Normalized Stats' }).count()) !== 1) fail('Normalized Stats Only did not switch Sort by to Normalized Stats');
+  if ((await page.getByRole('button', { name: 'Sort and Filter by: Normalized Stats' }).count()) !== 1) fail('Normalized Stats Only did not switch Sort by to Normalized Stats');
   const normOnly = await prOrder();
   if (normOnly.length < 5 || !normOnly.every((x, i) => Number.isFinite(x) && (i === 0 || normOnly[i - 1] >= x))) fail(`Normalized Stats Only is not ordered by the normalized PR: ${normOnly}`);
   await page.getByRole('button', { name: /^Stat display/ }).click();
-  await page.getByRole('menuitemradio', { name: 'Regular + Normalized Stats', exact: true }).click();
+  await page.getByRole('menuitemradio', { name: 'Normalized + Regular Stats', exact: true }).click();
   await page.waitForTimeout(300);
-  if ((await page.getByRole('button', { name: 'Sort columns by: Regular Stats' }).count()) !== 1 || (await topNames()) !== defaultNames) fail('leaving Normalized Stats Only did not return to the regular default order');
-  console.log('default sort OK: Sort by starts on Regular Stats (regular PR order, normalized bold on top); Normalized Stats Only sorts by the normalized PR and leaving it returns to the regular order');
+  if ((await page.getByRole('button', { name: 'Sort and Filter by: Normalized Stats' }).count()) !== 1) fail('Normalized + Regular Stats did not keep Sort by on Normalized Stats');
+  await page.getByRole('button', { name: /^Stat display/ }).click();
+  await page.getByRole('menuitemradio', { name: 'Regular Stats Only', exact: true }).click();
+  await page.waitForTimeout(300);
+  if ((await page.getByRole('button', { name: 'Sort and Filter by: Regular Stats' }).count()) !== 1 || (await topNames()) !== defaultNames) fail('Regular Stats Only did not return Sort by to Regular Stats and the regular default order');
+  await page.getByRole('button', { name: /^Stat display/ }).click();
+  await page.getByRole('menuitemradio', { name: 'Normalized + Regular Stats', exact: true }).click();
+  await page.waitForTimeout(300);
+  if ((await page.getByRole('button', { name: 'Sort and Filter by: Regular Stats' }).count()) !== 1 || (await topNames()) !== defaultNames) fail('Normalized + Regular Stats changed Sort by or the order');
+  console.log('default sort OK: Sort by starts on Regular Stats (regular PR order, normalized bold on top); Normalized Stats Only sorts by the normalized PR, Normalized + Regular Stats keeps the basis, Regular Stats Only returns to the regular order');
   const checkSorts = async (heads, scope) => {
   for (const head of heads) {
     const orders = {};
     for (const [basis, label] of [['normalized', 'Normalized Stats'], ['regular', 'Regular Stats']]) {
       for (const dir of ['desc', 'asc']) {
-        await pickMenu('Sort columns by', label);
+        await pickMenu('Sort and Filter by', label);
         await pickMenu('Stat display', `${label} Only`);
         const v = await sortedBy(head, dir);
         if (!monotone(v, dir)) fail(`${scope} ${head} under Sort by ${label} is not sorted by the ${basis} rating (${dir}): ${v.join(', ')}`);
@@ -956,16 +1252,16 @@ try {
   };
   await checkSorts(['PR7', 'PR15', 'PR30', 'PR'], 'All table:');
   // A single position sorts the same way (it has its own ranking path).
-  await page.getByRole('button', { name: 'D', exact: true }).click();
+  await onlyPosition(page, 'D');
   await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
   await checkSorts(['PR7', 'PR30', 'PR'], 'D:');
-  await page.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
+  await onlyPosition(page, 'All');
   console.log('player rater sorting OK: PR7, PR15, PR30 and PR header sorts follow Sort by (Regular / Normalized), both directions');
   // Back to the defaults, and the All table's default order (choosing a position resets the sort), for the steps that follow.
-  await pickMenu('Sort columns by', 'Regular Stats');
-  await pickMenu('Stat display', 'Regular + Normalized Stats');
-  await page.getByRole('button', { name: 'G', exact: true }).click();
-  await page.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
+  await pickMenu('Sort and Filter by', 'Regular Stats');
+  await pickMenu('Stat display', 'Normalized + Regular Stats');
+  await onlyPosition(page, 'G');
+  await onlyPosition(page, 'All');
   console.log(`player rater OK: ${researchHead.join(', ')}; McDavid ${mcCells.slice(2).join(' / ').replace(/\s+/g, ' ')}; goalies listed`);
   // Persistent table header (2026-11-24): scrolled down and sideways, the header stays under the tab bar
   // and lines up with its columns (scroll-driven; browsers without it show the normal header row).
@@ -1025,7 +1321,11 @@ try {
     await p.locator('.sheet').getByRole('button', { name: /^Move to Bench/ }).click();
     await p.locator('.sheet').waitFor({ state: 'detached', timeout: 10_000 });
   };
-  const resetPeriod = (p) => p.getByRole('button', { name: /^Reset (?!Day ).+ to Optimal$/ }).click();
+  const resetPeriod = async (p) => {
+    await p.getByRole('button', { name: /^Reset (?!Day ).+ to Optimal$/ }).click();
+    const ask = p.getByRole('alertdialog', { name: 'Revert lineup changes?', exact: true });
+    await ask.getByRole('button', { name: 'Revert', exact: true }).click();
+  };
   if (day < 0) {
     console.log('reset check skipped: Connor McDavid has no game in the selected week');
   } else {
@@ -1033,7 +1333,6 @@ try {
     if ((await inLineup(page)) || (await savedDays(page)) !== 1) fail('manual removal from the lineup was not applied');
     await resetPeriod(page);
     await until(async () => (await inLineup(page)) && (await savedDays(page)) === 0, 'Reset to Optimal did not update the lineup on screen and in saved data');
-    if (dialogs.at(-1) !== 'Revert lineup changes?') fail(`reset confirmation wording: ${JSON.stringify(dialogs.at(-1))}`);
     console.log('reset OK: lineup and saved data updated at once; confirmation "Revert lineup changes?"');
 
     const other = await context.newPage();
@@ -1049,7 +1348,7 @@ try {
     await other.evaluate(([k, v]) => localStorage.setItem(k, v), [otherKey, JSON.stringify({ version: 1, roster: [] })]);
     await sleep(500);
     await myTeam();
-    if (!/^My Roster\s*1$/.test((await page.locator('.team-tabs .tab', { hasText: 'My Roster' }).innerText()).trim())) fail('a change to the other site\'s storage reached this page');
+    if (!/^My Team \(1 player\)$/.test((await page.getByLabel('Team', { exact: true }).locator('option').first().innerText()).trim())) fail('a change to the other site\'s storage reached this page');
     await page.getByRole('button', { name: 'Games Optimizer', exact: true }).click();
     await other.evaluate(([k, v]) => localStorage.setItem(k, v), [otherKey, otherSiteData]);
     await other.close();
@@ -1081,8 +1380,24 @@ try {
     const mcCell = () => page.locator('.sg-scroll .sg-row', { hasText: 'Connor McDavid' }).locator('.sg-cell').first();
     const sheet = page.locator('.sheet');
     await mcCell().click();
+    // Fantasy IR needs an explicit injury designation (2026-12-16): a healthy player is not offered Move to IR; setting Out on the Player Card (the user's manual status) makes it available.
+    if (await sheet.getByRole('button', { name: /^Move to IR/ }).isEnabled()) fail('Team Schedule panel offers Move to IR for a healthy player');
+    const setMcDavidInjury = async (choice) => {
+      await page.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.r-name').first().waitFor({ timeout: 30_000 });
+      await page.locator('.rrow', { hasText: 'Connor McDavid' }).locator('.name-link').first().click();
+      await page.locator('.inj-chip').first().click();
+      await page.getByRole(choice === 'Reset' ? 'menuitem' : 'menuitemradio', { name: choice }).click();
+      await page.keyboard.press('Escape');
+      await page.goto(`${base}#lineup`, { waitUntil: 'domcontentloaded' });
+      await page.getByRole('button', { name: 'Team Schedule', exact: true }).click();
+      await mcCell().waitFor({ timeout: 30_000 });
+    };
+    await page.keyboard.press('Escape');
+    await setMcDavidInjury('Out');
+    await mcCell().click();
     const toIr = sheet.getByRole('button', { name: /^Move to IR/ });
-    if (!(await toIr.isEnabled())) fail('Team Schedule panel does not offer Move to IR');
+    if (!(await toIr.isEnabled())) fail('Team Schedule panel does not offer Move to IR for a player set to Out');
     await toIr.click();
     if (!/games fit your lineup/.test(await sheet.innerText())) fail('Move to IR confirmation (before/after games) not shown from Team Schedule');
     await sheet.getByRole('button', { name: 'Cancel' }).click();
@@ -1100,6 +1415,7 @@ try {
     await sheet.locator('.sheet-actions').getByRole('button', { name: 'Move off IR' }).click();
     await sheet.getByRole('button', { name: 'Done' }).click();
     if (await onIr()) fail('Move off IR from Team Schedule did not restore the player');
+    await setMcDavidInjury('Reset'); // back to healthy for the steps that follow
     await page.getByRole('button', { name: 'Set Lineup', exact: true }).click();
     console.log('team schedule IR OK: Move to IR offered, Cancel keeps the roster, confirm moves to IR (IR section, Move off IR)');
   }
@@ -1122,16 +1438,17 @@ try {
     await aboutPage.locator('.table-wrap table tbody tr').first().waitFor({ timeout: 30_000 });
     await aboutPage.getByRole('link', { name: 'About', exact: true }).click();
     await aboutPage.getByRole('heading', { name: 'About Playoff Planner' }).waitFor({ timeout: 10_000 }).catch(() => fail('About page did not render after clicking About (blank page?)'));
-    // The About copy is the owner's, verbatim (2026-11-30; Trade Lab paragraph 2026-12-08).
+    // The About copy is the owner's, verbatim (2026-11-30; product descriptions and How Our Data Is Updated 2026-12-28).
     const aboutCopy = [
-      'Playoff Planner enables fantasy hockey managers to make informed roster decisions, improve their teams, and increase their chances of winning it all.',
-      'Managers can explore how their rosters align with upcoming NHL schedules across multiple time horizons, compare games by team and date, identify lineup opportunities, and evaluate how their custom roster and league settings shape their options.',
-      'The normalized Player Rankings and Player Rater enable apples-to-apples player comparisons, even when there are significant differences in games played. This gives managers another perspective when evaluating potential trade targets, identifying emerging players, and recognizing production that might otherwise go overlooked.',
-      'Trade Lab helps managers evaluate potential trades by showing how proposed moves affect their lineup and games gained or lost. It also projects player production across selectable time periods using each player’s production rate and scheduled games.',
-      'No proprietary overall scores or arbitrary player grades. Just data.',
-      'Created by Jeff Maser.',
+      'Playoff Planner gives fantasy hockey managers the tools to make smarter roster decisions, from planning around NHL schedules to evaluating players, projections, and potential trades.',
+      'Compare NHL games by team and date across upcoming time periods, and see how your roster and league settings affect lineup opportunities.',
+      'Player Rankings and Player Rater provide normalized player comparisons that account for differences in games played.',
+      'Trade Lab shows how proposed trades affect your lineup and games gained or lost, with projected player production across selectable time periods.',
+      'Player statistics are updated using NHL game data after all games scheduled for the day are final and the statistics are available. Player ratings are recalculated with each update. Games currently in progress are not included.',
     ];
     const aboutText = (await aboutPage.locator('.about p').allInnerTexts()).map((t) => t.replace(/\s+/g, ' ').trim());
+    if (!(await aboutPage.getByRole('heading', { name: 'How Our Data Is Updated', exact: true }).count())) fail('the About page has no How Our Data Is Updated section');
+    if ((await aboutPage.getByText('Created by Jeff Maser', { exact: false }).count())) fail('About still credits Jeff Maser');
     if (aboutText.join('\n') !== aboutCopy.join('\n')) fail(`About copy differs from the owner's text:\n${aboutText.join('\n')}`);
     await aboutPage.getByRole('tab', { name: 'Schedules', exact: true }).click();
     await aboutPage.locator('.table-wrap table tbody tr').first().waitFor({ timeout: 10_000 }).catch(() => fail('the app did not come back after leaving About'));
@@ -1147,9 +1464,9 @@ try {
   if (!(await page.locator('.panel-head .legend', { hasText: 'You have players on this team' }).isVisible())) fail('the Grid blue-dot legend is not visible with a roster');
   console.log('grid legend OK: "You have players on this team" shown beside the blue dots');
 
-  // Comparison = pinning (2026-12-01): "Compare a player" on Player Rankings pins the player through the one shared pinned list (the pin control My Players
+  // Comparison = pinning (2026-12-01): "Compare a player" on Player Rankings pins the player through the one shared pinned list (the same pin control the ranking rows
   // uses): the row sits at the top, is not placed in the ranking and moves nobody else's rank, shows no comparison shading, can be unpinned one at a time,
-  // is the same on My Players, and "Clear pinned players" empties the whole shared list from either tab. The saved roster never changes.
+  // and "Clear Pinned Players" empties the whole pinned list. The saved roster never changes.
   {
     const stats = JSON.parse(await readFile('public/data/skater-stats.json', 'utf8')).skaters;
     const cand = stats.filter((x) => x.gamesPlayed >= 1 && x.gamesPlayed <= 4 && x.assists >= 2).sort((a, b) => b.assists / b.gamesPlayed - a.assists / a.gamesPlayed)[0];
@@ -1180,11 +1497,12 @@ try {
       }
     };
     await page.getByRole('button', { name: 'Stats Normalizer', exact: true }).click();
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
+    // The sort of an earlier step is kept between visits (2026-12-27) and would also order the pinned rows: a page load starts from the default order, which lists them in pin order.
+    await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    if ((await page.getByRole('button', { name: /^Clear comparison/ }).count()) || !(await page.getByRole('button', { name: 'Clear pinned players' }).isDisabled())) fail('Clear pinned players is missing or enabled with nothing pinned');
+    if ((await page.getByRole('button', { name: /^Clear comparison/ }).count()) || !(await page.getByRole('button', { name: 'Clear Pinned Players' }).isDisabled())) fail('Clear Pinned Players is missing or enabled with nothing pinned');
     // A player Min GP leaves out: pinned from the search, listed first, not in the ranking, no comparison shading.
-    await page.getByLabel(/Min GP/).fill(String(minGp));
+    await setMinGp(page, String(minGp));
     const before = await bodyRows();
     await search(cand.name);
     await page.locator('.rank-table tbody.pinned-rows tr').first().waitFor({ timeout: 10_000 });
@@ -1194,88 +1512,75 @@ try {
     const look = await page.locator('.rank-table tbody.pinned-rows tr').first().evaluate((tr) => ({ cls: tr.className, ev: tr.querySelectorAll('.ev-remove').length, bg: getComputedStyle(tr.querySelector('td')).backgroundColor, shadow: getComputedStyle(tr.querySelector('th.sticky')).boxShadow }));
     if (look.cls.includes('cmp') || look.ev || look.bg === 'rgb(247, 243, 230)' || look.shadow !== 'none') fail(`a pinned compared player still has comparison styling: ${JSON.stringify(look)}`);
     // A player already in the ranking: pinned from the search, the others keep their ranks.
-    await page.getByLabel(/Min GP/).fill('0');
+    await setMinGp(page, '0');
     const ranked = await bodyRows();
-    const at3 = ranked.findIndex((r, i) => i >= 2 && !/^G ·/.test(r.split('|')[2]) && !r.split('|')[3]); // a skater not on the roster
+    const at3 = ranked.findIndex((r, i) => i >= 2 && !/ · G( \[|$)/.test(r.split('|')[2]) && !r.split('|')[3]); // a skater not on the roster
     const third = ranked[at3].split('|')[1];
     await search(third);
     await page.waitForFunction((n) => [...document.querySelectorAll('.rank-table tbody.pinned-rows tr')].some((tr) => tr.textContent.includes(n)), third, { timeout: 10_000 });
     const after = await bodyRows();
     if (after.slice(0, ranked.length - 1).join() !== ranked.filter((_, i) => i !== at3).join()) fail(`pinning a ranked player moved or re-ranked the others: ${after.slice(0, 9)} vs ${ranked.slice(0, 9)}`);
     if ((await pinnedNames('.rank-table')).join() !== `${cand.name},${third}`) fail(`multiple pins are not listed in pin order: ${await pinnedNames('.rank-table')}`);
-    // One shared list: My Players shows both; unpinning one there unpins it here.
-    await page.getByRole('tab', { name: 'My Players' }).click();
-    await page.locator('.eval-table tbody.pinned-rows tr').first().waitFor({ timeout: 10_000 });
-    if ((await pinnedNames('.eval-table')).join() !== `${cand.name},${third}`) fail(`My Players does not show the same pinned list: ${await pinnedNames('.eval-table')}`);
-    await page.evaluate((n) => [...document.querySelectorAll('.eval-table tbody.pinned-rows tr')].find((tr) => tr.textContent.includes(n)).querySelector('button.ev-pin').click(), cand.name);
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
-    if ((await pinnedNames('.rank-table')).join() !== third) fail(`unpinning on My Players did not unpin on Player Rankings: ${await pinnedNames('.rank-table')}`);
-    // And back: pin on Player Rankings with the control, then Clear pinned players on My Players empties both tabs, manual pins included.
-    const skater0 = ranked.find((r) => !/^G ·/.test(r.split('|')[2]) && r.split('|')[1] !== third).split('|')[1]; // goalies can be pinned here but have no row on My Players
+    // One pinned list: the pin control unpins one player and leaves the other; a ranking row's pin control adds one; Clear Pinned Players empties the list.
+    await page.evaluate((n) => [...document.querySelectorAll('.rank-table tbody.pinned-rows tr')].find((tr) => tr.textContent.includes(n)).querySelector('button.ev-pin').click(), cand.name);
+    if ((await pinnedNames('.rank-table')).join() !== third) fail(`unpinning ${cand.name} did not leave only ${third} pinned: ${await pinnedNames('.rank-table')}`);
+    const skater0 = ranked.find((r) => !/ · G( \[|$)/.test(r.split('|')[2]) && r.split('|')[1] !== third).split('|')[1];
     await page.locator(`.rank-table tbody:not(.pinned-rows) tr:has-text("${skater0}") button.ev-pin`).first().click();
-    await page.getByRole('tab', { name: 'My Players' }).click();
-    if ((await pinnedNames('.eval-table')).length !== 2) fail('a pin made on Player Rankings is missing on My Players');
-    await page.getByRole('button', { name: 'Clear pinned players' }).click();
-    if (await page.locator('.eval-table tbody.pinned-rows tr').count()) fail('Clear pinned players on My Players left pinned rows there');
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
-    if (await page.locator('.rank-table tbody.pinned-rows tr').count()) fail('Clear pinned players on My Players left pinned rows on Player Rankings');
+    if ((await pinnedNames('.rank-table')).length !== 2) fail('a pin made from a ranking row is missing from the pinned list');
+    await page.getByRole('button', { name: 'Clear Pinned Players' }).click();
+    if (await page.locator('.rank-table tbody.pinned-rows tr').count()) fail('Clear Pinned Players left pinned rows');
     // From Player Rankings too.
     await search(cand.name);
     await page.locator('.rank-table tbody.pinned-rows tr').first().waitFor({ timeout: 10_000 });
-    await page.getByRole('button', { name: 'Clear pinned players' }).click();
-    if (await page.locator('.rank-table tbody.pinned-rows tr').count()) fail('Clear pinned players on Player Rankings did not clear');
+    await page.getByRole('button', { name: 'Clear Pinned Players' }).click();
+    if (await page.locator('.rank-table tbody.pinned-rows tr').count()) fail('Clear Pinned Players on Player Rankings did not clear');
     // A thin ranking (Min GP leaves fewer than 30 players): pinning must still not move the visible rows, whatever else the page renders (the hidden `.sh-cap` copy once made this fail with 10 ranked players, 2026-12-08).
     {
-      const thinGp = [...new Set(stats.map((x) => x.gamesPlayed))].sort((x, y) => x - y).find((g) => stats.filter((x) => x.gamesPlayed >= g).length <= 25);
-      if (thinGp === undefined || stats.filter((x) => x.gamesPlayed >= thinGp).length < 3 || thinGp <= cand.gamesPlayed) fail(`no thin Min GP for the pinning check (thin ${thinGp}, ${cand.name} ${cand.gamesPlayed} GP)`);
-      await page.getByLabel(/Min GP/).fill(String(thinGp));
-      await page.waitForFunction((n) => document.querySelectorAll('.rank-table:not([aria-hidden="true"]) tbody:not(.pinned-rows) tr').length === n, stats.filter((x) => x.gamesPlayed >= thinGp).length, { timeout: 10_000 }).catch(() => {});
+      // Many skaters can be tied at the highest GP, so Min GP alone is not always thin: thinRanking.ts then adds an ice-time condition (Refresh run 51017154007, 2026-12-22).
+      const thin = thinRankingFilter(stats, cand.gamesPlayed);
+      if (!thin) fail(`the snapshot has no thin ranking above ${cand.gamesPlayed} GP for the pinning check (${stats.length} skaters)`);
+      const thinName = `Min GP ${thin.minGp}${thin.minToi === null ? '' : `, ATOI ${thin.minToi}`}`;
+      await setMinGp(page, String(thin.minGp), thin.minToi);
+      await page.waitForFunction((n) => document.querySelectorAll('.rank-table:not([aria-hidden="true"]) tbody:not(.pinned-rows) tr').length === n, thin.count, { timeout: 10_000 }).catch(() => {});
       const thinBefore = await bodyRows();
-      if (thinBefore.length >= 30) fail(`Min GP ${thinGp} left ${thinBefore.length} ranked rows, not a thin ranking`);
+      if (thinBefore.length !== thin.count) fail(`${thinName} left ${thinBefore.length} ranked rows, the snapshot has ${thin.count} such skaters`);
+      if (thinBefore.some((r) => r.split('|')[1] === cand.name)) fail(`${thinName} did not leave out ${cand.name} (${cand.gamesPlayed} GP)`);
       await search(cand.name);
       await page.locator('.rank-table tbody.pinned-rows tr').first().waitFor({ timeout: 10_000 });
       const thinAfter = await bodyRows();
-      if (thinAfter.join() !== thinBefore.join()) fail(`pinning a compared player changed a thin ranking (Min GP ${thinGp}, ${thinBefore.length} rows): ${thinBefore.length} rows before, ${thinAfter.length} after`);
-      await page.getByRole('button', { name: 'Clear pinned players' }).click();
-      await page.getByLabel(/Min GP/).fill('0'); // as the check above left it: later checks (goalies) need the unfiltered ranking
+      if (thinAfter.join() !== thinBefore.join()) fail(`pinning a compared player changed a thin ranking (${thinName}, ${thinBefore.length} rows): ${thinBefore.length} rows before, ${thinAfter.length} after`);
+      await page.getByRole('button', { name: 'Clear Pinned Players' }).click();
+      await setMinGp(page, '0'); // as the check above left it: later checks (goalies) need the unfiltered ranking
     }
-    await page.getByRole('tab', { name: 'My Players' }).click();
-    if (await page.locator('.eval-table tbody.pinned-rows tr').count()) fail('Clear pinned players on Player Rankings left pinned rows on My Players');
     if ((await page.evaluate((k) => JSON.stringify(JSON.parse(localStorage.getItem(k)).roster), siteKey)) !== rosterBefore) fail('pinning changed the saved roster');
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
-    console.log(`pinned comparison OK: ${cand.name} (${cand.gamesPlayed} GP, outside Min GP ${minGp}) and ${third} pinned from the search sit at the top without moving any rank, one list on both tabs, unpinned singly, Clear pinned players empties both tabs, no comparison shading`);
+    console.log(`pinned comparison OK: ${cand.name} (${cand.gamesPlayed} GP, outside Min GP ${minGp}) and ${third} pinned from the search sit at the top without moving any rank, one list on both tabs, unpinned singly, Clear Pinned Players empties both tabs, no comparison shading`);
   }
 
   // Player Rankings search finds players on your own roster (2026-12-01; they were left out of the compare search): choosing one pins it through the shared pinned list,
   // it shows pinned (roster-shaded) on both tabs, and the pin control unpins it again.
   {
     await page.getByRole('button', { name: 'Stats Normalizer', exact: true }).click();
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
     await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
     await page.getByLabel('Add a comparison player').fill('McDavid');
     await page.locator('.suggest li', { hasText: 'Connor McDavid' }).first().click();
     await page.waitForFunction(() => [...document.querySelectorAll('.rank-table tbody.pinned-rows tr')].some((tr) => tr.textContent.includes('Connor McDavid')), null, { timeout: 10_000 });
     if (!(await page.locator('.rank-table tbody.pinned-rows tr.roster-row', { hasText: 'Connor McDavid' }).count())) fail('a pinned rostered player is not shown with the roster shading');
-    await page.getByRole('tab', { name: 'My Players' }).click();
-    if (!(await page.locator('.eval-table tbody.pinned-rows tr', { hasText: 'Connor McDavid' }).count())) fail('a rostered player pinned from the Player Rankings search is missing on My Players');
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
     await page.evaluate(() => [...document.querySelectorAll('.rank-table tbody.pinned-rows tr')].find((tr) => tr.textContent.includes('Connor McDavid')).querySelector('button.ev-pin').click());
     if (await page.locator('.rank-table tbody.pinned-rows tr', { hasText: 'Connor McDavid' }).count()) fail('the pin control did not unpin a rostered player');
-    if (!(await page.getByRole('button', { name: 'Clear pinned players' }).isDisabled())) fail('Clear pinned players is enabled with nothing pinned');
+    if (!(await page.getByRole('button', { name: 'Clear Pinned Players' }).isDisabled())) fail('Clear Pinned Players is enabled with nothing pinned');
     console.log('rostered search OK: Connor McDavid (on the roster) is found in the Player Rankings search, pinned with the roster shading on both tabs, and unpinned with the pin control');
   }
 
   // Goalies in the Player Rankings search and pins (2026-12-01): the search finds any goalie with a Player Rater row (not only skaters), the shared pin
-  // control pins and unpins them, a pinned goalie stays visible in Player Rankings (All and G views), and My Players lists a pinned goalie (2026-12-02).
+  // control pins and unpins them, a pinned goalie stays visible in Player Rankings (All and G views).
   {
     await page.getByRole('button', { name: 'Stats Normalizer', exact: true }).click();
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
     await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await page.getByRole('button', { name: 'G', exact: true }).click();
+    await onlyPosition(page, 'G');
     await page.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
     await gViewReady(page);
     const goalie = (await page.locator('.rank-table tbody:not(.pinned-rows) tr:not(.roster-row) th .ev-name span').first().innerText()).trim();
-    await page.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
+    await onlyPosition(page, 'All');
     const search = page.getByLabel('Add a comparison player');
     await search.fill(goalie);
     const hit = page.locator('.suggest li', { hasText: goalie }).first();
@@ -1285,25 +1590,19 @@ try {
     const pinnedGoalie = () => page.locator('.rank-table tbody.pinned-rows tr', { hasText: goalie });
     await pinnedGoalie().first().waitFor({ timeout: 10_000 });
     if (!(await pinnedGoalie().locator('button.ev-pin').count())) fail('a pinned goalie has no pin control in Player Rankings (All)');
-    await page.getByRole('button', { name: 'G', exact: true }).click();
+    await onlyPosition(page, 'G');
     if (!(await pinnedGoalie().locator('button.ev-pin').count())) fail('a pinned goalie is not shown (with its pin control) in the Player Rankings G view');
-    await page.getByRole('tab', { name: 'My Players' }).click();
-    if (!(await page.locator('.eval-table tbody.pinned-rows tr', { hasText: goalie }).locator('button.ev-pin').count())) fail('a pinned goalie is missing (or has no pin control) in the My Players pinned rows');
-    await page.getByRole('button', { name: 'G', exact: true }).click();
-    if (!(await page.locator('.rank-table tbody.pinned-rows tr', { hasText: goalie }).locator('button.ev-pin').count())) fail('a pinned goalie is missing from the My Players G view');
-    await page.getByRole('tab', { name: 'Player Rankings' }).click();
-    await page.getByRole('button', { name: 'G', exact: true }).click();
     await pinnedGoalie().locator('button.ev-pin').first().click();
     if (await page.locator('.rank-table tbody.pinned-rows tr', { hasText: goalie }).count()) fail('the pin control did not unpin the goalie');
-    await page.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
+    await onlyPosition(page, 'All');
     await search.fill(goalie);
     await page.locator('.suggest li', { hasText: goalie }).first().waitFor({ timeout: 10_000 });
     await search.fill('');
-    console.log(`goalie pins OK: ${goalie} found in the Player Rankings search, pinned and unpinned with the shared pin control, kept visible (All and G views) while pinned, and shown in the My Players pinned rows`);
+    console.log(`goalie pins OK: ${goalie} found in the Player Rankings search, pinned and unpinned with the shared pin control, kept visible (All and G views) while pinned`);
   }
 
   // Goalie workflow end to end (2026-12-02), on a desktop and a 390px touch browser: every named goalie in the Player Rater is found by name, a pin made from the search or from a
-  // goalie's own row (All and G views) is saved, survives a reload, shows in the pinned rows of All and G, is listed on My Players, and unpins; skater pinning is unaffected.
+  // goalie's own row (All and G views) is saved, survives a reload, shows in the pinned rows of All and G, and unpins; skater pinning is unaffected.
   {
     const saved = await page.evaluate((k) => localStorage.getItem(k), siteKey);
     const prefsKey = siteKey.replace('optimizer', 'evaluator');
@@ -1316,12 +1615,12 @@ try {
       const pinnedRow = (name) => g.locator('.rank-table tbody.pinned-rows tr', { hasText: name });
       await g.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
       await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await press(g.getByRole('button', { name: 'G', exact: true }));
+      await onlyPosition(g, 'G');
       await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
       await gViewReady(g);
       const names = (await g.locator('.rank-table tbody:not(.pinned-rows) tr th .ev-name span').allInnerTexts()).map((n) => n.trim()).filter((n) => !/not in player data/.test(n));
       if (names.length < 20) fail(`${label}: only ${names.length} named goalies in the G view`);
-      await press(g.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }));
+      await onlyPosition(g, 'All');
       const search = g.getByLabel('Add a comparison player');
       for (const n of names) { // every named goalie is searchable
         await search.fill(n);
@@ -1337,7 +1636,7 @@ try {
       await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
       await pinnedRow(goalie).first().waitFor({ timeout: 10_000 });
       if (!(await pinnedIds()).includes(id)) fail(`${label}: the pinned goalie was not kept after a reload`);
-      await press(g.getByRole('button', { name: 'G', exact: true }));
+      await onlyPosition(g, 'G');
       await pinnedRow(goalie).first().waitFor({ timeout: 10_000 });
       if ((await g.locator('.rank-table tbody:not(.pinned-rows) tr', { hasText: goalie }).count()) !== 0) fail(`${label}: the pinned goalie is listed twice in the G view`);
       await press(pinnedRow(goalie).locator('button.ev-pin').first());
@@ -1345,96 +1644,92 @@ try {
       // Pin from the goalie's own row in G, then in All.
       await press(g.locator('.rank-table tbody:not(.pinned-rows) tr', { hasText: goalie }).locator('button.ev-pin').first());
       await pinnedRow(goalie).first().waitFor({ timeout: 10_000 });
-      await press(g.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }));
+      await onlyPosition(g, 'All');
       await pinnedRow(goalie).first().waitFor({ timeout: 10_000 });
       await press(pinnedRow(goalie).locator('button.ev-pin').first());
       if ((await pinnedIds()).includes(id)) fail(`${label}: unpinning from the All view did not remove the pin`);
       await search.fill(goalie);
       await press(g.locator('.suggest li', { hasText: goalie }).first());
       for (const pos of ['C', 'LW', 'RW', 'D']) { // a pinned goalie stays visible in the skater position views too
-        await press(g.getByRole('button', { name: pos, exact: true }));
+        await onlyPosition(g, pos);
         await pinnedRow(goalie).first().waitFor({ timeout: 10_000 }).catch(() => fail(`${label}: the pinned goalie is not shown in the ${pos} view`));
       }
-      await press(g.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }));
+      await onlyPosition(g, 'All');
       await press(pinnedRow(goalie).locator('button.ev-pin').first());
-      // Skater pinning from the same search still works, and My Players never lists a pinned goalie.
+      // Skater pinning from the same search still works.
       await search.fill(goalie);
       await press(g.locator('.suggest li', { hasText: goalie }).first());
       await search.fill('McDavid');
       await press(g.locator('.suggest li', { hasText: 'Connor McDavid' }).first());
       await pinnedRow('Connor McDavid').first().waitFor({ timeout: 10_000 });
-      await press(g.getByRole('tab', { name: 'My Players' }));
-      await g.locator('.eval-table').first().waitFor({ timeout: 30_000 });
-      if (!(await g.locator('.eval-table tbody.pinned-rows tr', { hasText: goalie }).locator('button.ev-pin').count())) fail(`${label}: My Players does not list the pinned goalie with its pin control`);
-      if (!(await g.locator('.eval-table tbody.pinned-rows tr', { hasText: 'Connor McDavid' }).count())) fail(`${label}: the pinned skater is missing on My Players`);
       await gctx.close();
     }
-    console.log('goalie workflow OK: every named goalie is found by name; a pin from the search or a goalie row survives a reload, shows once in the All and G views, unpins from either, and is listed on My Players while pinned; skater pinning unchanged (desktop and 390px touch)');
+    console.log('goalie workflow OK: every named goalie is found by name; a pin from the search or a goalie row survives a reload, shows once in the All and G views, unpins from either, skater pinning unchanged (desktop and 390px touch)');
   }
 
-  // Goalies in My Players (2026-12-02): a rostered goalie is a row of the All table like a skater (skater stats "—", the selected goalie categories as columns, then the Player Rater
-  // columns, as in Player Rankings), is searchable and pinnable from My Players, shows in the G view, and no explanatory note replaces it; skater rows and columns are unchanged.
+  // Health badges and the pin (2026-12-27): the pin icon has a corner of the Player cell to itself. Every listed player gets one of the five badges in turn; no badge, name or other text may touch a pin icon, pinned or not, and nothing may leave the cell.
   {
     const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
-    const prefsKey = siteKey.replace('optimizer', 'evaluator');
-    const players = JSON.parse(await (await fetch(`${base}data/players.json`)).text()).players;
-    const probe = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    await probe.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, saved]);
-    const q = await probe.newPage();
-    await q.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
-    await q.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await q.getByRole('button', { name: 'G', exact: true }).click();
-    await gViewReady(q);
-    const gname = (await q.locator('.rank-table tbody:not(.pinned-rows) tr:not(.roster-row) th .ev-name span').nth(2).innerText()).trim();
-    const gid = players.find((p) => p.name === gname && p.positions?.[0] === 'G')?.nhlId;
-    if (!gid) fail(`could not find the directory id of the goalie ${gname}`);
-    await probe.close();
-    for (const [label, touch] of [['desktop', false], ['touch 390px', true]]) {
-      const ctx = await browser.newContext({ viewport: { width: touch ? 390 : 1280, height: 900 }, hasTouch: touch, isMobile: touch });
-      await ctx.addInitScript(([k, v, pk]) => { if (localStorage.getItem(k) === null) { localStorage.setItem(k, JSON.stringify(v)); localStorage.removeItem(pk); } }, [siteKey, { ...saved, roster: [...saved.roster, { playerId: `nhl-${gid}`, onIr: false }] }, prefsKey]);
-      const m = await ctx.newPage();
-      const press = (loc) => (touch ? loc.tap() : loc.click());
-      await m.goto(`${base}#evaluator`, { waitUntil: 'domcontentloaded' });
-      await m.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      const row = m.locator('.eval-table tbody:not(.pinned-rows) tr', { hasText: gname });
-      await row.first().waitFor({ timeout: 15_000 }).catch(() => fail(`${label}: the rostered goalie ${gname} is not a row of My Players`));
-      if (!/^G · /m.test((await row.first().locator('.ev-meta').innerText()).trim())) fail(`${label}: the goalie row does not show "G · team"`);
-      const heads = (await m.locator('.eval-table thead th').allInnerTexts()).map((t) => t.trim());
-      if (!heads.some((h) => /^GAA/.test(h)) || !heads.some((h) => /^PR/.test(h))) fail(`${label}: My Players has no goalie / Player Rater columns once a goalie is listed: ${heads}`);
-      const cells = (await row.first().locator('td').allInnerTexts()).map((t) => t.trim());
-      if (cells.filter((t) => t === '—').length < 3 || !cells.some((t) => /^\.\d{3}$/.test(t))) fail(`${label}: the goalie row cells are not skater "—" then goalie stats: ${cells}`);
-      if ((await m.locator('.ev-legend, .eval-foot').filter({ hasText: /Goalies aren/ }).count()) || (await m.locator('body').innerText()).includes('Goalies aren’t')) fail(`${label}: an explanatory goalie note is still shown on My Players`);
-      const order = await m.locator('.eval-table tbody:not(.pinned-rows) tr th .ev-name span').allInnerTexts();
-      if (order.at(-1)?.trim() !== gname) fail(`${label}: the goalie row is not listed after the skaters: ${order.slice(-3)}`);
-      if (order.length < 2 || !order[0].trim()) fail(`${label}: skater rows are missing on My Players`);
-      // Pin and unpin the rostered goalie from My Players; it moves to the pinned rows and back.
-      await press(row.first().locator('button.ev-pin'));
-      await m.locator('.eval-table tbody.pinned-rows tr', { hasText: gname }).first().waitFor({ timeout: 10_000 });
-      await press(m.locator('.eval-table tbody.pinned-rows tr', { hasText: gname }).locator('button.ev-pin').first());
-      await m.locator('.eval-table tbody:not(.pinned-rows) tr', { hasText: gname }).first().waitFor({ timeout: 10_000 });
-      // Sorting: a goalie column sorts the goalies first, PR keeps working, a skater column leaves the goalie last.
-      for (const head of ['PR', 'GAA', 'G']) {
-        const th = m.locator('.eval-table thead th.sortable', { hasText: new RegExp(`^${head}\\b`) }).first();
-        if (!(await th.count())) continue;
-        await th.evaluate((e) => e.click()); // the column may sit off-screen on a phone
-        if (!(await m.locator('.eval-table tbody:not(.pinned-rows) tr', { hasText: gname }).count())) fail(`${label}: the goalie row vanished after sorting by ${head}`);
-      }
-      // Search: the goalie is found from My Players and pinned from there.
-      const search = m.getByLabel('Add a comparison player');
-      await search.fill(gname.split(' ').slice(-1)[0]);
-      if (!(await m.locator('.suggest li', { hasText: gname }).count())) fail(`${label}: the My Players search does not offer the goalie ${gname}`);
-      // G view still lists your goalie with a pin control; the other positions list no goalie columns.
-      await press(m.getByRole('button', { name: 'G', exact: true }));
-      if (!(await m.locator('.rank-table tbody tr', { hasText: gname }).locator('button.ev-pin').count())) fail(`${label}: the My Players G view lacks the goalie or its pin control`);
-      await press(m.getByRole('button', { name: 'D', exact: true }));
-      if ((await m.locator('.eval-table tbody tr', { hasText: gname }).count()) || (await m.locator('.eval-table thead th', { hasText: /^GAA/ }).count())) fail(`${label}: a goalie row or goalie column shows in the D view of My Players`);
-      await ctx.close();
+    const players = JSON.parse(await (await fetch(`${base}data/players.json`)).text()).players.filter((p) => p.nhlId);
+    const statuses = ['INJURY_RESERVE', 'DAY_TO_DAY', 'SUSPENSION', 'OUT', 'QUESTIONABLE'];
+    const injuryOverrides = Object.fromEntries(players.map((p, i) => [`nhl-${p.nhlId}`, statuses[i % 5]]));
+    for (const w of [1280, 390, 360]) {
+      const hctx = await browser.newContext({ viewport: { width: w, height: 900 }, hasTouch: w < 600, isMobile: w < 600 });
+      await hctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, { ...saved, injuryOverrides }]);
+      const h = await hctx.newPage();
+      await h.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
+      await h.locator('.rank-table tbody .inj-badge').first().waitFor({ timeout: 60_000 });
+      const more = h.getByRole('button', { name: /^Show \d+ More/ });
+      for (let i = 0; i < 4 && (await more.count()); i++) await more.first().click();
+      const measure = () => h.evaluate(() => {
+        const bad = [], tags = new Set();
+        const pen = document.createElement('canvas').getContext('2d');
+        let rows = 0;
+        for (const th of document.querySelectorAll('.rank-table tbody th.sticky')) {
+          const icon = th.querySelector('.ev-pin svg')?.getBoundingClientRect();
+          if (!icon?.width) continue;
+          rows++;
+          const cell = th.getBoundingClientRect(), badge = th.querySelector('.inj-badge'), text = document.createRange();
+          text.selectNodeContents(th.querySelector('.ev-meta'));
+          const meta = [...text.getClientRects(), ...(badge ? [badge.getBoundingClientRect()] : [])];
+          text.selectNodeContents(th.querySelector('.ev-name'));
+          const all = [...meta, ...text.getClientRects()];
+          if (badge) {
+            tags.add(badge.textContent.trim());
+            const words = th.querySelector('.ev-meta').textContent;
+            if (/·\s*\[/.test(words)) bad.push(`a dot before the badge: ${words}`);
+            // Level means level with the capitals (team, positions). Measured from the baseline and the font's own cap height, not the text's line box, whose centre differs from font to font.
+            const meta = th.querySelector('.ev-meta'), mark = document.createElement('span');
+            mark.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
+            meta.insertBefore(mark, badge);
+            const b = badge.getBoundingClientRect(), baseline = mark.getBoundingClientRect().top;
+            mark.remove();
+            text.selectNodeContents(meta.firstChild);
+            const line = [...text.getClientRects()].pop(), style = getComputedStyle(meta);
+            pen.font = `${style.fontSize} ${style.fontFamily}`;
+            const off = (b.top + b.bottom) / 2 - (baseline - pen.measureText('C').actualBoundingBoxAscent / 2);
+            const sameLine = Math.abs((b.top + b.bottom - line.top - line.bottom) / 2) < 8; // a badge that wrapped has no text beside it
+            if (sameLine && Math.abs(off) > 0.75) bad.push(`badge ${off.toFixed(1)}px off centre: ${words}`);
+          }
+          if (all.some((r) => r.right > icon.left && r.left < icon.right && r.bottom > icon.top && r.top < icon.bottom) || [...all, icon].some((r) => r.left < cell.left || r.right > cell.right + 0.5 || r.bottom > cell.bottom + 0.5)) bad.push(th.textContent.trim());
+        }
+        return { rows, bad, tags: [...tags].sort().join() };
+      });
+      const listed = await measure();
+      if (listed.rows < 50 || listed.tags !== '[DTD],[IR],[O],[Q],[SSPD]') fail(`health badges ${w}px: not every badge was shown ${JSON.stringify(listed)}`);
+      if (listed.bad.length) fail(`health badges ${w}px: ${listed.bad.length} players' text meets the pin icon or leaves the cell, or the badge is misplaced: ${listed.bad.slice(0, 5)}`);
+      const first = h.locator('.rank-table tbody:not(.pinned-rows) tr').first();
+      const name = (await first.locator('.ev-name').innerText()).trim();
+      await first.locator('button.ev-pin').click();
+      await h.locator('.rank-table tbody.pinned-rows tr', { hasText: name }).first().waitFor({ timeout: 10_000 });
+      const pinned = await measure();
+      if (pinned.bad.length) fail(`health badges ${w}px, a player pinned: text meets the pin icon or leaves the cell, or the badge is misplaced: ${pinned.bad.slice(0, 5)}`);
+      await hctx.close();
     }
-    console.log('goalies in My Players OK: a rostered goalie is a row of the All table after the skaters ("G · team", skater stats "—", goalie categories and Player Rater columns as in Player Rankings), pins and unpins there, sorts with the columns, is searchable and listed in the G view, no explanatory note, not in the D view (desktop and 390px touch)');
+    console.log('health badges and pins OK: [IR], [DTD], [SSPD], [O] and [Q] stay clear of the pin icon at 1280, 390 and 360px, pinned and not, with no dot before them and level with the text');
   }
 
-  // Row shading (2026-12-02): the two Stats Normalizer tabs use opposite blue conventions, and goalies follow them like skaters. My Players: blue = NOT on your roster (pinned,
-  // non-rostered players); Player Rankings: blue = on your roster. Checked on the rendered background colours for a rostered and a non-rostered goalie and skater.
+  // Row shading (2026-12-02): the two Stats Normalizer tabs use opposite blue conventions, and goalies follow them like skaters. Player Rankings: blue = on your roster (My Players, which used the opposite convention, was removed 2026-12-22). Checked on the rendered background colours for a rostered and a non-rostered goalie and skater.
   {
     const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
     const players = JSON.parse(await (await fetch(`${base}data/players.json`)).text()).players;
@@ -1457,7 +1752,7 @@ try {
       if (!r) fail(`${where}: no row for ${name}; pinned ids ${JSON.stringify(await pinnedNow())}; pinned rows: ${JSON.stringify(await g.evaluate(() => [...document.querySelectorAll('.eval-table tbody.pinned-rows tr')].map((r) => r.querySelector('.ev-name')?.textContent.trim())))}; url ${g.url()}`);
       if (r.blue !== shaded || r.th !== shaded) fail(`${where}: ${name} is ${r.blue ? 'blue' : 'white'}, expected ${shaded ? 'blue' : 'white'}`);
     };
-    const pinnedNow = () => g.evaluate(() => { const k = Object.keys(localStorage).find((x) => /^playoff-evaluator/.test(x)); return k ? JSON.parse(localStorage.getItem(k)).pinned : []; });
+    const pinnedNow = () => g.evaluate((k) => { const v = localStorage.getItem(k); return v === null ? [] : JSON.parse(v).pinned; }, evalKey);
     const pin = async (name) => {
       const search = g.getByLabel('Add a comparison player');
       const before = (await pinnedNow()).length;
@@ -1470,14 +1765,14 @@ try {
       }
       fail(`row shading: could not pin ${name} from the search`);
     };
-    for (const [tab, route, blueIfRostered] of [['My Players', 'evaluator', false], ['Player Rankings', 'player-rankings', true]]) {
+    for (const [tab, route, blueIfRostered] of [['Player Rankings', 'player-rankings', true]]) {
       await g.goto(`${base}#${route}`, { waitUntil: 'domcontentloaded' });
       await g.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await g.getByLabel(/Min GP/).first().fill('0');
-      await g.evaluate(() => { const k = Object.keys(localStorage).find((x) => /^playoff-evaluator/.test(x)); if (k) { const v = JSON.parse(localStorage.getItem(k)); v.pinned = []; localStorage.setItem(k, JSON.stringify(v)); } });
+      await setMinGp(g, '0');
+      await g.evaluate((k) => { if (localStorage.getItem(k) !== null) { const v = JSON.parse(localStorage.getItem(k)); v.pinned = []; localStorage.setItem(k, JSON.stringify(v)); } }, evalKey);
       await g.reload({ waitUntil: 'domcontentloaded' });
       await g.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await g.getByLabel(/Min GP/).first().fill('0');
+      await setMinGp(g, '0');
       for (const n of [nameOf(yoursId), nameOf(otherId), 'Connor McDavid', 'Leon Draisaitl']) await pin(n);
       // pinned rows: a goalie / skater on your roster and one not
       await expectShade(`${tab} pinned`, nameOf(yoursId), false, blueIfRostered);
@@ -1485,25 +1780,26 @@ try {
       await expectShade(`${tab} pinned`, 'Connor McDavid', false, blueIfRostered);
       await expectShade(`${tab} pinned`, 'Leon Draisaitl', false, !blueIfRostered);
       // the G view of both tabs follows the same rule for its pinned goalies
-      await g.getByRole('button', { name: 'G', exact: true }).tap();
+      await onlyPosition(g, 'G');
       await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
       await expectShade(`${tab} G view pinned`, nameOf(yoursId), false, blueIfRostered);
       await expectShade(`${tab} G view pinned`, nameOf(otherId), false, !blueIfRostered);
       if (tab === 'Player Rankings') {
         // an unpinned rostered / non-rostered goalie in the table body
-        await g.evaluate(() => { const k = Object.keys(localStorage).find((x) => /^playoff-evaluator/.test(x)); const v = JSON.parse(localStorage.getItem(k)); v.pinned = []; localStorage.setItem(k, JSON.stringify(v)); });
+        await g.evaluate((k) => { const v = JSON.parse(localStorage.getItem(k)); v.pinned = []; localStorage.setItem(k, JSON.stringify(v)); }, evalKey);
         await g.reload({ waitUntil: 'domcontentloaded' });
         await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-        await g.getByRole('button', { name: 'G', exact: true }).tap();
+        await onlyPosition(g, 'G');
         await expectShade('Player Rankings G view', nameOf(yoursId), true, true);
         await expectShade('Player Rankings G view', nameOf(otherId), true, false);
       }
     }
     await ctx.close();
-    console.log('row shading OK: My Players blue = not on your roster, Player Rankings blue = on your roster, for pinned and listed goalies (All and G views) and unchanged for skaters (390px touch)');
+    console.log('row shading OK: Player Rankings blue = on your roster, for pinned and listed goalies (All and G views) and unchanged for skaters (390px touch)');
   }
 
-  // [IR] on goalies (2026-12-02): a rostered goalie on IR shows "[IR]" under the name on Player Rankings (All and G views) as on My Players; a rostered goalie not on IR does not.
+  // No fantasy-IR marker (2026-12-22): a rostered goalie in a fantasy IR slot shows nothing extra under the name on Player Rankings (All and G views); "[IR]" now belongs only to the NHL
+  // injured-reserve health badge, which these rows do not carry. The goalie rows are still found and shown, so the check cannot pass on a missing row.
   {
     const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
     const players = JSON.parse(await (await fetch(`${base}data/players.json`)).text()).players;
@@ -1512,8 +1808,8 @@ try {
     const probe = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     await probe.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await probe.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await probe.getByLabel(/Min GP/).first().fill('0');
-    await probe.getByRole('button', { name: 'G', exact: true }).click();
+    await setMinGp(probe, '0');
+    await onlyPosition(probe, 'G');
     await probe.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
     const topNames = await probe.locator('.rank-table tbody:not(.pinned-rows) tr:not(.roster-row) .ev-name span').evaluateAll((els) => els.slice(0, 2).map((e) => e.textContent.trim()));
     await probe.close();
@@ -1527,78 +1823,18 @@ try {
     const check = async (where, route, gView) => {
       await g.goto(`${base}#${route}`, { waitUntil: 'domcontentloaded' });
       await g.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await g.getByLabel(/Min GP/).first().fill('0');
-      if (gView) { await g.getByRole('button', { name: 'G', exact: true }).click(); await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 }); }
+      await setMinGp(g, '0');
+      if (gView) { await onlyPosition(g, 'G'); await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 }); }
       for (let i = 0; i < 60 && !((await meta(nameOf(irId))).length && (await meta(nameOf(activeId))).length); i++) await g.waitForTimeout(250); // the Player Rater and rows may still be loading
       const a = await meta(nameOf(irId));
       const b = await meta(nameOf(activeId));
-      if (!a.length || !a.every((t) => /\[IR\]/.test(t))) fail(`${where}: the rostered goalie on IR ${nameOf(irId)} does not show [IR]: ${JSON.stringify(a)}`);
-      if (!b.length || b.some((t) => /\[IR\]/.test(t))) fail(`${where}: the rostered goalie not on IR ${nameOf(activeId)} shows [IR] (or is missing): ${JSON.stringify(b)}`);
+      if (!a.length || a.some((t) => /\[IR\]/.test(t))) fail(`${where}: the rostered goalie in an IR slot ${nameOf(irId)} shows a fantasy-IR [IR] marker (or is missing): ${JSON.stringify(a)}`);
+      if (!b.length || b.some((t) => /\[IR\]/.test(t))) fail(`${where}: the rostered goalie not in an IR slot ${nameOf(activeId)} shows [IR] (or is missing): ${JSON.stringify(b)}`);
     };
-    await check('My Players', 'evaluator', false);
-    await check('My Players G view', 'evaluator', true);
     await check('Player Rankings', 'player-rankings', false);
     await check('Player Rankings G view', 'player-rankings', true);
     await ctx.close();
-    console.log('goalie IR OK: a rostered goalie on IR shows [IR], one not on IR does not, on My Players and Player Rankings (All and G views)');
-  }
-
-  // League-selected goalie columns and zero-game rostered goalies on My Players (2026-12-08): the goalie columns follow League Settings whatever the roster holds, and a rostered goalie
-  // with no games in a season stays on the table with the same "No NHL games in <season>" warning a skater gets (no invented zero stats); the season's own stats return when the season changes back.
-  {
-    const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
-    const players = JSON.parse(await (await fetch(`${base}data/players.json`)).text()).players;
-    const curRater = JSON.parse(await (await fetch(`${base}data/player-rater.json`)).text());
-    const hSeason = (await historicalSeasons()).at(-1).season;
-    const hRater = JSON.parse(await (await fetch(`${base}data/player-rater-${hSeason}.json`)).text());
-    const gid = Object.keys(curRater.goalies).find((k) => curRater.goalies[k].s?.[0] > 0 && !hRater.goalies[k]?.s && players.some((p) => p.id === k));
-    if (!gid) console.log('zero-game goalie check skipped: no goalie with games now and none in the completed season');
-    else {
-      const goalie = players.find((p) => p.id === gid);
-      const open = async (roster, goalieCats) => {
-        const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-        await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, { ...saved, roster, scoring: { ...saved.scoring, goalie: goalieCats } }]);
-        const g = await ctx.newPage();
-        await g.goto(`${base}#evaluator`, { waitUntil: 'domcontentloaded' });
-        await g.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-        return { ctx, g };
-      };
-      const heads = (g) => g.evaluate(() => [...document.querySelectorAll('.eval-table thead th')].map((t) => t.textContent.replace(/[↓↑\s]/g, '')).filter(Boolean));
-      const skaters = saved.roster.filter((r) => players.find((p) => p.id === r.playerId)?.positions?.[0] !== 'G');
-      // League has goalie categories, roster has no goalies: the goalie columns are still there.
-      let t = await open(skaters, ['w', 'gaa', 'svpct']);
-      let h = await heads(t.g);
-      for (const c of ['W', 'GAA', 'SV%']) if (!h.includes(c)) fail(`My Players, no goalies on the roster: the selected goalie column ${c} is missing (${h})`);
-      for (const c of ['GS', 'SO']) if (h.includes(c)) fail(`My Players: ${c} shows although League Settings does not select it (${h})`);
-      await t.ctx.close();
-      // League excludes goalie categories: none show.
-      t = await open([...skaters, { playerId: gid, onIr: false }], []);
-      h = await heads(t.g);
-      if (['W', 'OTL', 'GAA', 'SV%'].some((c) => h.includes(c))) fail(`My Players: goalie columns show with no goalie category selected (${h})`);
-      await t.ctx.close();
-      // League has goalie categories and the roster has a goalie: normal columns; a season without games keeps the goalie with the warning, and the stats return afterwards.
-      t = await open([...skaters, { playerId: gid, onIr: false }], ['w', 'gaa', 'svpct']);
-      const row = t.g.locator('.eval-table tbody tr', { hasText: goalie.name });
-      await row.first().waitFor({ timeout: 30_000 });
-      h = await heads(t.g);
-      if (!h.includes('W') || !h.includes('SV%')) fail(`My Players with a goalie: goalie columns missing (${h})`);
-      const gpNow = (await row.first().locator('td').first().innerText()).trim();
-      if (gpNow !== String(curRater.goalies[gid].s[0])) fail(`My Players: ${goalie.name} shows GP ${gpNow}, the rater has ${curRater.goalies[gid].s[0]}`);
-      await t.g.locator('#season-select').selectOption(hSeason);
-      await t.g.locator('.eval-table tbody tr', { hasText: goalie.name }).locator('.ev-reason', { hasText: `No NHL games in ${seasonLabel(hSeason)}` }).waitFor({ timeout: 30_000 });
-      if (!/G · /.test(await t.g.locator('.eval-table tbody tr', { hasText: goalie.name }).first().innerText())) fail(`My Players ${hSeason}: ${goalie.name} lost the G position line`);
-      const hh = await heads(t.g);
-      if (!hh.includes('W') || !hh.includes('SV%')) fail(`My Players ${hSeason}: goalie columns vanished in a season where the goalie has no games (${hh})`);
-      await t.g.getByRole('button', { name: 'G', exact: true }).click();
-      await t.g.locator('.eval-table tbody tr', { hasText: goalie.name }).locator('.ev-reason', { hasText: `No NHL games in ${seasonLabel(hSeason)}` }).waitFor({ timeout: 30_000 });
-      await t.g.getByRole('button', { name: 'All', exact: true }).first().click();
-      await t.g.locator('#season-select').selectOption(curRater.season);
-      await t.g.locator('.eval-table tbody tr', { hasText: goalie.name }).locator('td.n').first().waitFor({ timeout: 30_000 });
-      const gpBack = (await t.g.locator('.eval-table tbody tr', { hasText: goalie.name }).first().locator('td').first().innerText()).trim();
-      if (gpBack !== String(curRater.goalies[gid].s[0])) fail(`My Players: after returning to ${curRater.season}, ${goalie.name} shows "${gpBack}"`);
-      await t.ctx.close();
-      console.log(`my players goalies OK: the goalie columns follow League Settings with no goalie on the roster and are absent when none is selected; ${goalie.name} stays on My Players (All and G views) with "No NHL games in ${seasonLabel(hSeason)}" and has normal stats again in the current season`);
-    }
+    console.log('goalie IR OK: a rostered goalie in a fantasy IR slot shows no [IR] marker on Player Rankings (All and G views)');
   }
 
   // Player Cards (2026-12-02): a player's name opens the same game-by-game card everywhere; the card is a table of team games (date + opponent, newest first) by the League Settings
@@ -1646,23 +1882,26 @@ try {
       const errs = [];
       pg.on('pageerror', (e) => errs.push(String(e)));
       const view0 = async () => pg.evaluate(() => ({ scale: window.visualViewport?.scale ?? 1, meta: document.querySelector('meta[name="viewport"]').content }));
-      await pg.goto(`${base}#evaluator`, { waitUntil: 'domcontentloaded' });
+      await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
       await pg.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
+      // Player Rankings reorders once the Player Rater has loaded (My Players, which this step used, never did): let it settle before reading a row.
+      await pg.waitForFunction(() => !/…/.test(document.querySelector('table tbody')?.innerText ?? '…'), null, { timeout: 30_000 });
+      await pg.waitForTimeout(700);
       const before = await view0();
-      // --- a skater: My Players
+      // --- a skater: Player Rankings
       const rows = pg.locator('.eval-table tbody:not(.pinned-rows) tr', { has: pg.locator('.name-link') });
       const link = rows.first().locator('.name-link').first();
       const skaterName = (await link.innerText()).trim();
       await press(pg, link, touch);
       await dialog(pg).waitFor({ timeout: 10_000 });
       if ((await dialog(pg).getAttribute('aria-label')) !== skaterName || !(await dialog(pg).locator('h2', { hasText: skaterName }).count())) fail(`${label}: the card is not titled with the player's name ${skaterName}`);
-      await pg.locator('.card-table').waitFor({ timeout: 15_000 });
+      await cardTable(pg, `${label}: skater card (${skaterName})`);
       const info = await pg.evaluate(() => {
         const sc = document.querySelector('.card-scroll');
         const heads = [...document.querySelectorAll('.card-table thead th')].map((t) => t.textContent);
-        const rowsEl = [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row)')];
-        const cat = document.querySelector('.card-table tbody tr:not(.card-season-row) .card-c-date');
-        const opp = document.querySelector('.card-table tbody tr:not(.card-season-row) .card-c-opp');
+        const rowsEl = [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row):not(.card-move)')];
+        const cat = document.querySelector('.card-table tbody tr:not(.card-season-row):not(.card-move) .card-c-date');
+        const opp = document.querySelector('.card-table tbody tr:not(.card-season-row):not(.card-move) .card-c-opp');
         const head = document.querySelector('.card-head').getBoundingClientRect();
         const rk = document.querySelector('.card-rk').getBoundingClientRect();
         const rost = document.querySelector('.card-rost').getBoundingClientRect();
@@ -1675,7 +1914,7 @@ try {
           season: (() => {
             const sr = document.querySelector('.card-table tbody tr:first-child.card-season-row');
             if (!sr) return null;
-            const heads = [...document.querySelectorAll('.card-table thead th')], cells = [...sr.children], g1 = [...document.querySelector('.card-table tbody tr:not(.card-season-row)').children];
+            const heads = [...document.querySelectorAll('.card-table thead th')], cells = [...sr.children], g1 = [...document.querySelector('.card-table tbody tr:not(.card-season-row):not(.card-move)').children];
             const R = (e) => e.getBoundingClientRect();
             const label = cells[0], span = label.querySelector('span'), rng = document.createRange();
             rng.selectNodeContents(span);
@@ -1748,13 +1987,13 @@ try {
       if (/Game Log|Scroll|swipe/i.test(info.text)) fail(`${label}: the card has explanatory text: ${info.text.slice(0, 80)}`);
       if (touch && (info.dialog.w >= info.vw - 4 || info.dialog.h >= info.vh - 4 || info.dialog.w < info.vw - 40)) fail(`${label}: the card is not an inset card (${JSON.stringify(info.dialog)} in ${info.vw}x${info.vh})`);
       // newest first, and the category column stays in view while the games scroll
-      const dates = await pg.locator('.card-table tbody tr:not(.card-season-row) .card-c-date').allInnerTexts();
+      const dates = await pg.locator('.card-table tbody tr:not(.card-season-row):not(.card-move) .card-c-date').allInnerTexts();
       const asNum = (t) => { const [m, d] = t.split('/').map(Number); return (m >= 8 ? m - 12 : m) * 40 + d; };
       if (dates.some((t, i) => i > 0 && asNum(t) > asNum(dates[i - 1]))) fail(`${label}: games are not newest first: ${dates.slice(0, 6)}`);
       const stay = await pg.evaluate(async () => {
         const sc = document.querySelector('.card-scroll');
-        const cat = document.querySelector('.card-table tbody tr:not(.card-season-row) .card-c-date');
-        const opp = document.querySelector('.card-table tbody tr:not(.card-season-row) .card-c-opp');
+        const cat = document.querySelector('.card-table tbody tr:not(.card-season-row):not(.card-move) .card-c-date');
+        const opp = document.querySelector('.card-table tbody tr:not(.card-season-row):not(.card-move) .card-c-opp');
         // Widen the table so there is something to scroll sideways even with few categories, then scroll both ways.
         document.querySelector('.card-table').style.minWidth = '1400px';
         sc.scrollLeft = 300; sc.scrollTop = 60; await new Promise((r) => setTimeout(r, 150));
@@ -1771,11 +2010,12 @@ try {
       await dialog(pg).waitFor({ timeout: 10_000 });
       await closeAndCheckFocus(pg, link, 'close');
       // --- Escape alone is enough, clicking the backdrop is not required. A goalie card: the goalie categories, SV% and GAA formatted
-      const gLink = pg.locator('.eval-table tbody tr', { hasText: goalieName }).locator('.name-link').first();
+      await onlyPosition(pg, 'G');
+      const gLink = pg.locator('.rank-table:not(.sh-strip):not(.sh-cap) tbody tr', { hasText: goalieName }).locator('.name-link').first();
       await gLink.waitFor({ timeout: 15_000 });
       await press(pg, gLink, touch);
-      await pg.locator('.card-table').waitFor({ timeout: 15_000 });
-      const g = await pg.evaluate(() => { const labels = [...document.querySelectorAll('.card-table thead th')].slice(2).map((t) => t.textContent); const rows = [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row)')].map((r) => [...r.children].slice(2).map((c) => c.textContent)); return { labels, season: [...document.querySelector('.card-season-row').children].map((c) => c.textContent), cells: labels.map((_, i) => rows.map((r) => r[i])), bubble: Math.round(document.querySelector('.card-rk').getBoundingClientRect().width * 10) / 10, bubbleH: Math.round(document.querySelector('.card-rk').getBoundingClientRect().height * 10) / 10, head: document.querySelector('.card-head').innerText.replace(/\n/g, ' '), metrics: document.querySelector('.card-metrics').innerText.replace(/\s+/g, ' ') }; });
+      await cardTable(pg, `${label}: goalie card`);
+      const g = await pg.evaluate(() => { const labels = [...document.querySelectorAll('.card-table thead th')].slice(2).map((t) => t.textContent); const rows = [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row):not(.card-move)')].map((r) => [...r.children].slice(2).map((c) => c.textContent)); return { labels, season: [...document.querySelector('.card-season-row').children].map((c) => c.textContent), cells: labels.map((_, i) => rows.map((r) => r[i])), bubble: Math.round(document.querySelector('.card-rk').getBoundingClientRect().width * 10) / 10, bubbleH: Math.round(document.querySelector('.card-rk').getBoundingClientRect().height * 10) / 10, head: document.querySelector('.card-head').innerText.replace(/\n/g, ' '), metrics: document.querySelector('.card-metrics').innerText.replace(/\s+/g, ' ') }; });
       if (g.labels.join(',') !== 'GS,W,L,OTL,SV,GA,SV%,GAA,SO') fail(`${label}: the goalie card columns are ${g.labels}`);
       {
         const line = canonGoalies.find((x) => x.nhlId === goalieId);
@@ -1816,7 +2056,9 @@ try {
     let missed;
     for (const s of stats.skaters.filter((x) => x.gamesPlayed >= 8 && x.gamesPlayed <= 24).slice(0, 120)) {
       const f = JSON.parse(await (await fetch(`${base}data/gamelogs/${s.nhlId}.json`)).text());
-      if (f.games.some((r) => r[4] === 'm') && f.games.some((r) => r[4] === 'p') && players.some((p) => p.nhlId === s.nhlId)) { missed = { id: s.nhlId, name: s.name, rows: f.games }; break; }
+      // One team, on an NHL roster, no dated team move: the card's timeline then lists exactly the published log's rows (src/domain/playerTimeline.ts).
+      const dir = players.find((p) => p.nhlId === s.nhlId);
+      if (f.games.some((r) => r[4] === 'm') && f.games.some((r) => r[4] === 'p') && dir && !dir.inactive && !(dir.stints ?? []).some((t) => t.from) && new Set(f.games.map((r) => r[3])).size === 1) { missed = { id: s.nhlId, name: s.name, rows: f.games }; break; }
     }
     if (!missed) fail('no skater with a missed team game was found in the published game logs');
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -1824,27 +2066,82 @@ try {
     const pg = await ctx.newPage();
     await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await pg.getByLabel(/Min GP/).first().fill('0');
+    await setMinGp(pg, '0');
     const search = pg.getByLabel('Add a comparison player');
+    // Closing a card removes the dialog and then, in a 0 ms timer, returns focus to the name that opened it (PlayerCard.tsx). Wait for both before touching the search box: a focus move that lands after search.fill() blurs the box and closes its suggestions (Refresh run 50430660278).
+    const closeCard = async () => {
+      await pg.keyboard.press('Escape');
+      await pg.locator('[role="dialog"].player-card').waitFor({ state: 'detached', timeout: 5_000 });
+      await pg.waitForFunction(() => document.activeElement?.classList.contains('name-link'), null, { timeout: 5_000 }).catch(() => fail('closing the Player Card did not return focus to the name that opened it'));
+    };
+    // Picks a player from the compare search's suggestions and, when no suggestion ever appears, says what the page showed (2026-12-19: one local run timed out here, 30 s on "waiting for .suggest li" for the team-move skater, with no way to tell why).
+    // The wait and its 30 s timeout are the same as before; only the failure message is new.
+    const pickSuggestion = async (name, label) => {
+      try {
+        await pg.locator('.suggest li', { hasText: name }).first().click();
+      } catch (err) {
+        const d = await pg
+          .evaluate(() => ({
+            value: document.querySelector('input[aria-label="Add a comparison player"]')?.value,
+            focus: document.activeElement?.outerHTML.slice(0, 120),
+            suggestions: [...document.querySelectorAll('.suggest li')].map((l) => l.textContent.trim()).slice(0, 6),
+            pinned: [...document.querySelectorAll('.rank-table tbody.pinned-rows tr')].map((r) => r.querySelector('.name-link')?.textContent.trim() ?? r.innerText.slice(0, 20)),
+            dialogOpen: !!document.querySelector('[role="dialog"]'),
+            rows: document.querySelectorAll('.rank-table tbody tr').length,
+          }))
+          .catch((e) => ({ error: e.message }));
+        fail(`${label}: no suggestion for ${name} (${err.message.split('\n')[0]})\n  search box: ${JSON.stringify(d.value)}; focus: ${d.focus}\n  suggestions shown: ${JSON.stringify(d.suggestions)}; already pinned: ${JSON.stringify(d.pinned)}; a dialog is open: ${d.dialogOpen}; table rows: ${d.rows}${d.error ? `; ${d.error}` : ''}`);
+      }
+    };
     await search.fill(missed.name);
-    await pg.locator('.suggest li', { hasText: missed.name }).first().click();
+    await pickSuggestion(missed.name, 'the compare search (missed games)');
     const link = pg.locator('.rank-table tbody.pinned-rows tr', { hasText: missed.name }).locator('.name-link').first();
     await link.click();
-    await pg.locator('.card-table').waitFor({ timeout: 15_000 });
-    const cols = await pg.evaluate(() => [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row)')].map((r) => ({ missed: r.classList.contains('card-off'), cells: [...r.children].slice(2).map((c) => c.textContent) })));
+    await cardTable(pg, `the card of ${missed.name} (missed games)`);
+    const cols = await pg.evaluate(() => [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row):not(.card-move)')].map((r) => ({ missed: r.classList.contains('card-off'), cells: [...r.children].slice(2).map((c) => c.textContent) })));
     const expectedMissed = missed.rows.filter((r) => r[4] === 'm').length;
     const shown = cols.filter((c) => c.missed);
     if (shown.length !== expectedMissed || !shown.every((c) => c.cells.every((x) => x === '—'))) fail(`the card shows ${shown.length} missed games (expected ${expectedMissed}) or they are not all — : ${JSON.stringify(shown.slice(0, 2))}`);
     if (cols.length !== missed.rows.length) fail(`the card has ${cols.length} columns for ${missed.rows.length} team games in the log`);
     const playedCols = cols.filter((c) => !c.missed);
     if (!playedCols.every((c) => c.cells.every((x) => x !== '—'))) fail('a game the player appeared in shows — instead of numbers');
-    await pg.keyboard.press('Escape');
+    await closeCard();
+    // A skater with a dated team move (2026-12-16): the card lists his teams' games across the move, one row per date, every appearance as published, and a team-change marker.
+    let moved;
+    for (const s of stats.skaters.filter((x) => x.gamesPlayed >= 3)) {
+      const dir = players.find((p) => p.nhlId === s.nhlId);
+      if (!dir || dir.inactive || !(dir.stints ?? []).some((t) => t.from)) continue;
+      const res = await fetch(`${base}data/gamelogs/${s.nhlId}.json`);
+      if (!res.ok) continue;
+      moved = { name: s.name, rows: JSON.parse(await res.text()).games };
+      break;
+    }
+    if (moved) {
+      await search.fill(moved.name);
+      await pickSuggestion(moved.name, 'the compare search (team move)');
+      await pg.locator('.rank-table tbody.pinned-rows tr', { hasText: moved.name }).locator('.name-link').first().click();
+      await cardTable(pg, `the card of ${moved.name} (team move)`);
+      const t = await pg.evaluate(() => ({
+        dates: [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row):not(.card-move) .card-c-date')].map((c) => c.getAttribute('title')),
+        played: [...document.querySelectorAll('.card-table tbody tr:not(.card-season-row):not(.card-move):not(.card-off) .card-c-date')].map((c) => c.getAttribute('title')),
+        moves: document.querySelectorAll('.card-table .card-move').length,
+        moveTexts: [...document.querySelectorAll('.card-table .card-move')].map((r) => r.textContent.trim()),
+      }));
+      const playedLog = moved.rows.filter((r) => r[4] === 'p').map((r) => r[0]).reverse();
+      if (new Set(t.dates).size !== t.dates.length) fail(`${moved.name}'s card lists a date twice`);
+      if (t.played.join() !== playedLog.join()) fail(`${moved.name}'s card played rows ${t.played.length} differ from the published log's ${playedLog.length}`);
+      if (t.dates.length < moved.rows.length) fail(`${moved.name}'s card has ${t.dates.length} rows, fewer than the published log's ${moved.rows.length}`);
+      if (t.moves < 1) fail(`${moved.name}'s card has no team-change marker`);
+      for (const m of t.moveTexts) if (!/^[A-Z]{2,3} → [A-Z]{2,3}$/.test(m)) fail(`${moved.name}'s team-change marker reads "${m}"; expected team abbreviations only, e.g. DET → MTL, with no date`);
+      await closeCard();
+      console.log(`player card timeline OK: ${moved.name} (team move) lists ${t.dates.length} team games (${moved.rows.length} in the published log), every appearance once, ${t.moves} team-change marker(s)`);
+    } else console.log('player card timeline: no skater with a dated team move today, check skipped');
     // A player without an NHL id has no card link (My Roster).
     const noId = saved.roster.map((r) => players.find((p) => p.id === r.playerId)).find((p) => p && p.nhlId === undefined);
     await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.r-name').first().waitFor({ timeout: 30_000 });
     if (noId) {
-      const row = pg.locator('tr', { has: pg.locator('.r-name', { hasText: noId.name }) }).first();
+      const row = pg.locator('.rrow', { has: pg.locator('.r-name', { hasText: noId.name }) }).first();
       if ((await row.count()) && (await row.locator('.name-link').count())) fail(`${noId.name} has no NHL id but their name opens a card`);
     }
     if (!(await pg.locator('.r-name .name-link').count())) fail('My Roster names do not open a Player Card');
@@ -1860,7 +2157,7 @@ try {
     const pg = await ctx.newPage();
     const settle = async () => { await pg.waitForFunction(() => !/…/.test(document.querySelector('table tbody')?.innerText ?? '…'), null, { timeout: 30_000 }); await pg.waitForTimeout(700); }; // the table reorders once the Player Rater has loaded
     const opens = async (where, loc) => {
-      if (/^(Player Rankings|My Players)/.test(where)) await settle(); else await pg.waitForTimeout(300);
+      if (/^Player Rankings/.test(where)) await settle(); else await pg.waitForTimeout(300);
       await loc.waitFor({ timeout: 15_000 });
       const name = (await loc.evaluate((el) => { const n = el.textContent.trim(); el.click(); return n; })); // read and click in one step: the table may still be reordering
       const d = pg.locator('[role="dialog"].player-card');
@@ -1872,15 +2169,12 @@ try {
     await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
     await opens('Player Rankings skater', pg.locator('.rank-table tbody:not(.pinned-rows) tr .name-link').first());
-    await pg.getByRole('button', { name: 'G', exact: true }).click();
+    await onlyPosition(pg, 'G');
     await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
     await opens('Player Rankings goalie', pg.locator('.rank-table tbody:not(.pinned-rows) tr .name-link').first());
-    await pg.goto(`${base}#evaluator`, { waitUntil: 'domcontentloaded' });
-    await pg.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await opens('My Players', pg.locator('.eval-table tbody:not(.pinned-rows) tr .name-link').first());
     await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.r-name .name-link').first().waitFor({ timeout: 30_000 });
-    await opens('My Roster', pg.locator('.r-name .name-link').first());
+    await opens('My Team', pg.locator('.r-name .name-link').first());
     await pg.goto(`${base}#lineup`, { waitUntil: 'domcontentloaded' });
     await pg.getByRole('button', { name: 'Set Lineup', exact: true }).click({ timeout: 30_000 });
     await pg.locator('.lu-main').first().waitFor({ timeout: 30_000 });
@@ -1921,7 +2215,163 @@ try {
     await pg.locator('.suggest li').first().waitFor({ timeout: 10_000 });
     if (await pg.locator('.suggest .name-link').count()) fail('search suggestions contain card links');
     await ctx.close();
-    console.log('player card links OK: names open the same card on Player Rankings (skaters and goalies), My Players, My Roster, Lineup (and its sheet), Team Schedule, Trade Lab and the Team Schedules and Grid blue-dot lists (which stay open); a Lineup row still opens its sheet from elsewhere; search suggestions are not links');
+    console.log('player card links OK: names open the same card on Player Rankings (skaters and goalies), My Roster, Lineup (and its sheet), Team Schedule, Trade Lab and the Team Schedules and Grid blue-dot lists (which stay open); a Lineup row still opens its sheet from elsewhere; search suggestions are not links');
+  }
+
+  // Navigation presentation and the My Team name (2026-12-14): six areas on one row at their original sizes (16px desktop, two-line labels on phones: 12px up to 430px and 11px up to 380px since 2026-12-22), never widening the page; the team name saves without touching the roster.
+  {
+    const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
+    for (const [w, font] of [[1280, '16px'], [800, '14px'], [390, '12px'], [360, '11px']]) {
+      const ctx = await browser.newContext({ viewport: { width: w, height: 800 } });
+      await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, saved]);
+      const pg = await ctx.newPage();
+      await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+      await pg.locator('.areas .area').first().waitFor({ timeout: 30_000 });
+      const n = await pg.evaluate(() => {
+        const a = [...document.querySelectorAll('.areas .area')];
+        return { count: a.length, rows: new Set(a.map((e) => Math.round(e.getBoundingClientRect().top))).size, font: getComputedStyle(a[0]).fontSize, over: document.documentElement.scrollWidth - innerWidth, names: a.map((e) => e.textContent.replace(/\s*!$/, '').replace(/\s+/g, ' ').trim()).join('|') };
+      });
+      if (n.count !== 6 || n.rows !== 1 || n.font !== font || n.over > 0 || n.names !== 'Games Optimizer|Stats Normalizer|Matchup Planner|Trade Lab|Teams|Settings') fail(`${w}px navigation: ${JSON.stringify(n)} (expected six areas on one row at ${font}, no page overflow)`);
+      if (w === 1280) {
+        const field = pg.getByLabel('Team Name');
+        if ((await field.getAttribute('placeholder')) !== 'My Team' || (await field.inputValue()) !== '') fail('the team name field is missing or not defaulting to My Team');
+        const before = await pg.evaluate((k) => JSON.stringify(JSON.parse(localStorage.getItem(k)).roster), siteKey);
+        await field.fill('Smoke Icemen');
+        await field.blur();
+        await pg.waitForTimeout(400);
+        const after = await pg.evaluate((k) => { const s = JSON.parse(localStorage.getItem(k)); return { name: s.teamName, roster: JSON.stringify(s.roster) }; }, siteKey);
+        if (after.name !== 'Smoke Icemen' || after.roster !== before) fail(`the team name was not saved alone: ${JSON.stringify(after.name)}`);
+        await pg.reload({ waitUntil: 'domcontentloaded' });
+        if ((await pg.getByLabel('Team Name').inputValue()) !== 'Smoke Icemen') fail('the team name did not survive a reload');
+        await pg.getByLabel('Team Name').fill('');
+        await pg.getByLabel('Team Name').blur();
+      }
+      await ctx.close();
+    }
+    console.log('navigation OK: six areas on one row at 16px (desktop), 14px (800px) and 12px (390px) and 11px (360px), no page overflow; the My Team name saves, shows "My Team" by default and leaves the roster alone');
+  }
+
+  // Saves of another tab that arrive faster than the page redraws (2026-12-29): the page once put back the state before the first of them (§G 38).
+  {
+    const saved = await page.evaluate((k) => localStorage.getItem(k), siteKey);
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, v); }, [siteKey, saved]);
+    const pg = await ctx.newPage();
+    await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+    await pg.locator('.r-name .name-link').first().waitFor({ timeout: 30_000 });
+    await pg.evaluate((k) => {
+      for (const [name, size] of [['Quick', 21], ['Quicker', 22], ['Quickest', 23]]) {
+        const oldValue = localStorage.getItem(k);
+        const s = JSON.parse(oldValue);
+        const newValue = JSON.stringify({ ...s, teamName: name, league: { ...s.league, rosterSize: size } });
+        localStorage.setItem(k, newValue);
+        window.dispatchEvent(new StorageEvent('storage', { key: k, oldValue, newValue }));
+      }
+    }, siteKey);
+    await sleep(500);
+    const got = await pg.evaluate((k) => { const s = JSON.parse(localStorage.getItem(k)); return `${s.teamName} ${s.league.rosterSize}`; }, siteKey);
+    if (got !== 'Quickest 23') fail(`three quick saves of another tab ended as "${got}"`);
+    await ctx.close();
+    console.log('quick saves of another tab OK: the last one stays');
+  }
+
+  // Player Card roster actions (2026-12-14, Batch 2): the card of a normal page changes My Team only, through a review (Cancel changes nothing, Confirm commits once); Matchup Planner and Trade Lab cards never do.
+  {
+    const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, saved]);
+    const pg = await ctx.newPage();
+    const errs = [];
+    pg.on('pageerror', (e) => errs.push(e.message));
+    const d = pg.locator('[role="dialog"].player-card');
+    const stored = () => pg.evaluate((k) => JSON.stringify(JSON.parse(localStorage.getItem(k)).roster), siteKey);
+    const buttons = async () => (await d.locator('.card-actions button').allInnerTexts()).map((t) => t.trim());
+    const chip = async () => (await d.locator('.card-status .card-chip').allInnerTexts()).join(' + '); // "Your Team" for My Team players, nothing otherwise
+    const closeCard = async () => { await pg.keyboard.press('Escape'); await d.waitFor({ state: 'detached', timeout: 5_000 }); };
+    await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+    await pg.locator('.r-name .name-link').first().waitFor({ timeout: 30_000 });
+    const pick = pg.locator('.r-name .name-link').first();
+    const pname = (await pick.innerText()).trim();
+    await pick.click();
+    await d.waitFor({ timeout: 10_000 });
+    if ((await d.getAttribute('data-target')) !== 'my-team') fail('a My Team page card has no My Team target');
+    // Fantasy IR needs an explicit injury designation (2026-12-16): a healthy player is offered Drop only; the card's own injury status set to Out adds Move to IR (this context's saved data is a copy).
+    if ((await buttons()).join('|') !== 'Drop') fail(`active healthy roster player actions: ${await buttons()}`);
+    await d.locator('.inj-chip').first().click();
+    await pg.getByRole('menuitemradio', { name: 'Out' }).click();
+    if ((await buttons()).join('|') !== 'Drop|Move to IR') fail(`active roster player actions after setting Out: ${await buttons()}`);
+    // Choosing an action only reviews: nothing is written until Confirm, and Cancel leaves the roster as it was.
+    const before = await stored();
+    await d.getByRole('button', { name: 'Drop', exact: true }).click();
+    const rev = d.getByRole('region', { name: /^Confirm: Drop/ });
+    await rev.waitFor({ timeout: 5_000 });
+    const text = await rev.innerText();
+    if (!new RegExp(`^Drop ${pname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} from Your Team\\?`).test(text) || /Active roster|Effective|Team:/.test(text)) fail(`the drop confirmation is not the concise question: ${text}`);
+    if ((await stored()) !== before) fail('opening a review changed the roster');
+    await rev.getByRole('button', { name: 'Cancel' }).click();
+    if ((await stored()) !== before || (await buttons()).join('|') !== 'Drop|Move to IR') fail('Cancel changed the roster or the card');
+    // Move to IR, confirmed once; the card closes, then shows IR and offers Activate; Activate restores it.
+    await d.getByRole('button', { name: 'Move to IR', exact: true }).click();
+    const irRev = d.getByRole('region', { name: /^Confirm: Move to IR/ });
+    await irRev.waitFor({ timeout: 5_000 });
+    if (/\bIR: \d|decision/.test(await irRev.innerText())) fail('the IR confirmation shows planner details or the advisory');
+    if (await irRev.getByRole('button', { name: 'Confirm' }).count()) {
+      await irRev.getByRole('button', { name: 'Confirm' }).click();
+      await d.waitFor({ state: 'detached', timeout: 5_000 });
+      await pg.locator('.r-name .name-link', { hasText: pname }).first().click();
+      await d.waitFor({ timeout: 10_000 });
+      if ((await chip()) !== 'Your Team' || (await buttons()).join('|') !== 'Activate') fail(`after Move to IR the card reads ${await chip()} / ${await buttons()}`);
+      await d.getByRole('button', { name: 'Activate', exact: true }).click();
+      await d.getByRole('region', { name: /^Confirm: Activate/ }).getByRole('button', { name: 'Confirm' }).click();
+      await d.waitFor({ state: 'detached', timeout: 5_000 });
+      await pg.locator('.r-name .name-link', { hasText: pname }).first().click();
+      await d.waitFor({ timeout: 10_000 });
+      if ((await chip()) !== 'Your Team' || (await buttons()).join('|') !== 'Drop|Move to IR') fail(`after Activate the card reads ${await chip()}`);
+    } else {
+      // The league's IR slots are full: the review explains it and cannot be confirmed.
+      if (!/limit/.test(await irRev.locator('[role="alert"]').innerText())) fail('a blocked Move to IR does not explain the limit');
+    }
+    await closeCard();
+    // Drop, then Add the same player back from Player Rankings (a page where he is not on My Team).
+    await pg.locator('.r-name .name-link', { hasText: pname }).first().click();
+    await d.getByRole('button', { name: 'Drop', exact: true }).click();
+    await d.getByRole('region', { name: /^Confirm: Drop/ }).getByRole('button', { name: 'Confirm' }).click();
+    await d.waitFor({ state: 'detached', timeout: 5_000 });
+    if (await pg.locator('.r-name .name-link', { hasText: pname }).count()) fail('a confirmed Drop left the player on today\'s roster');
+    await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
+    await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
+    await setMinGp(pg, '0');
+    await pg.getByLabel('Add a comparison player').fill(pname);
+    await pg.locator('.suggest li', { hasText: pname }).first().click();
+    await pg.locator('.rank-table tbody.pinned-rows tr', { hasText: pname }).locator('.name-link').first().click();
+    await d.waitFor({ timeout: 10_000 });
+    if ((await chip()) !== '' || /On roster|Not on roster/.test(await d.innerText()) || (await buttons()).join('|') !== 'Add') fail(`the dropped player's card reads ${await chip()} / ${await buttons()}`);
+    await d.getByRole('button', { name: 'Add', exact: true }).click();
+    await d.getByRole('region', { name: /^Confirm: Add/ }).getByRole('button', { name: 'Confirm' }).click();
+    await d.waitFor({ state: 'detached', timeout: 5_000 });
+    await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+    if (!(await pg.locator('.r-name .name-link', { hasText: pname }).count())) fail('a confirmed Add did not put the player back on My Team');
+    // Matchup Planner and Trade Lab pages offer no roster action on any card.
+    for (const hash of ['matchup', 'trades']) {
+      await pg.goto(`${base}#${hash}`, { waitUntil: 'domcontentloaded' });
+      await pg.waitForTimeout(800);
+      const link = pg.locator('.name-link').first();
+      if (await link.count()) {
+        await link.click();
+        await d.waitFor({ timeout: 10_000 });
+        if ((await d.getAttribute('data-target')) !== 'none' || (await d.locator('.card-actions').count())) fail(`a card opened on #${hash} offers roster actions`);
+        await closeCard();
+      }
+    }
+    // Navigating away closes an open card.
+    await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+    await pg.locator('.r-name .name-link').first().click();
+    await d.waitFor({ timeout: 10_000 });
+    await pg.evaluate(() => { history.replaceState(null, '', '#lineup'); window.dispatchEvent(new HashChangeEvent('hashchange')); });
+    await d.waitFor({ state: 'detached', timeout: 5_000 }).catch(() => fail('changing page did not close the open Player Card'));
+    if (errs.length) fail(`page errors while using the card actions: ${errs[0]}`);
+    await ctx.close();
+    console.log(`player card actions OK: ${pname}'s card on My Team offers Drop and Move to IR, a review (My Team, date, counts) that Cancel leaves untouched, Move to IR / Activate / Drop / Add each confirmed once from the card, no actions on Matchup Planner or Trade Lab cards, and a page change closes the card`);
   }
 
   // Trade Lab redesign (2026-12-03): a builder and a results view. Checks the builder (no inner scroll area, Simulate Trade enabled only with an add and a drop), the results
@@ -1990,6 +2440,8 @@ try {
         return played.length ? [played.length, played.reduce((t, r) => t + r[5], 0), played.reduce((t, r) => t + r[6], 0)] : null;
       };
       const checkA = async (label, x, side, idx, win) => {
+        // While a new production basis loads, the previous basis's table stays up (aria-busy): wait for it to be replaced (2026-12-23). The basis label changes first and is no sign of readiness.
+        await pg.waitForFunction(() => !document.querySelector('[aria-busy="true"]'), null, { timeout: 30_000 });
         const r = (await rows(pg)).find((q) => q.cat === 'A');
         const g = await gamesOf(pg, x);
         // Production rows are [GP, G, A, ...]: the season row, last season's season row, or a Custom window summed from the player's game log up to the snapshot's latest night.
@@ -2064,7 +2516,7 @@ try {
           const imp = [...document.querySelectorAll('.tcs tfoot td[data-impact] > *')], rec = document.querySelector('.tcs [data-record]'), lbl = [...document.querySelectorAll('.tcs tr.tcs-head th.tcs-num')], val = [...document.querySelectorAll('.tcs tbody tr[data-side="out"] td.tcs-num')];
           const txt = (e) => { const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect(); };
           return {
-            phone: innerWidth <= 560, inTop: !!document.querySelector('.tcs-section .impact-window'), inBreakdown: !!document.querySelector('.tl-production .impact-window, .tl-production .impact-custom'),
+            phone: innerWidth <= 560, inTop: !!document.querySelector('.tcs-section .impact-window'), inBreakdown: !!document.querySelector('.tl-production .impact-window, .tl-production .impact-slot'),
             before: !!(document.querySelector('.tcs-section .impact-window').compareDocumentPosition(document.querySelector('.tl-production')) & Node.DOCUMENT_POSITION_FOLLOWING),
             dx: Math.max(...imp.map((e) => Math.abs(c(e).x - c(rec).x))), dy: Math.max(...lbl.map((e, i) => { const t = txt(e), v = txt(val[i]); return Math.abs(t.top + t.height / 2 - (v.top + v.height / 2)); })),
             fs: [...document.querySelectorAll('.lu-stat b')].map((e) => parseFloat(getComputedStyle(e).fontSize)),
@@ -2081,17 +2533,17 @@ try {
         if (pres.h !== 'Projected Production' || !pres.hs.includes('Projection Breakdown') || pres.hs.filter((h) => h === 'Projected Production').length !== 1) fail(`trade lab at ${width}px: section headings ${JSON.stringify(pres.hs)}`);
         if (!sm.aligned) fail(`trade lab at ${width}px: the summary's headings, totals and impact figures are not aligned`);
         if (sm.tables !== 1 || sm.overflowPage) fail(`trade lab at ${width}px: the summary is ${sm.tables} tables or the page scrolls sideways (${sm.overflowPage})`);
-        if (sm.names.join('|') !== `${nameOf(sk[0])}|${nameOf(sk[2])}`) fail(`trade lab at ${width}px: the summary names ${JSON.stringify(sm.names)}`);
+        if (sm.names.map((t) => t.replace(/^(outgoing players|incoming players)\s*/i, '').trim()).join('|') !== `${nameOf(sk[0])}|${nameOf(sk[2])}` || !/^outgoing players/i.test(sm.names[0]) || !/^incoming players/i.test(sm.names[1])) fail(`trade lab at ${width}px: the summary names ${JSON.stringify(sm.names)}`);
       }
       if (await pg.getByText('Production per Game').count() || await pg.locator('.info-btn, .infotip').count()) fail('trade lab: a removed element is back');
       if (!/Season rate \(\d{4}–\d{2}\) × games remaining in/.test(await pg.locator('.impact-basis').innerText()) || /from [A-Z][a-z]{2} \d/.test(await pg.locator('.impact-basis').innerText())) fail(`trade lab: the basis line reads ${JSON.stringify(await pg.locator('.impact-basis').innerText())}`);
       // The production basis (2026-12-07): Season, Last Season and Custom, in that order; Season is the default. A basis changes the production, never the games; Edit Trade keeps the selection and the basis.
       const basisBtns = pg.locator('.impact-window[aria-label="Production basis"] button');
-      if ((await basisBtns.allTextContents()).join('|') !== 'Season|Last Season|Custom') fail(`trade lab: production bases ${await basisBtns.allTextContents()}`);
+      if ((await basisBtns.allTextContents()).join('|') !== 'Season|Last Season|Last X Days|Custom Range') fail(`trade lab: production bases ${await basisBtns.allTextContents()}`);
       if ((await pg.locator('.impact-window[aria-label="Production basis"] button[aria-pressed="true"]').allTextContents()).join() !== 'Season') fail('trade lab: Season is not the default production basis');
-      if (await pg.getByLabel('Custom production days').count()) fail('trade lab: the Custom day box shows although Custom is not selected');
+      if (await pg.getByLabel('Last X Days: number of days').count()) fail('trade lab: the Custom day box shows although Custom is not selected');
       const gamesBefore = [await gamesOf(pg, out), await gamesOf(pg, inc)];
-      const geo = () => pg.evaluate(() => { const bs = [...document.querySelectorAll('.impact-window[aria-label="Production basis"] button')].map((b) => b.getBoundingClientRect()); const t = document.querySelector('.impact-window').getBoundingClientRect(), c = document.querySelector('.impact-custom')?.getBoundingClientRect(), card = document.querySelector('.tcs-section'), cr = card.getBoundingClientRect(), pad = parseFloat(getComputedStyle(card).paddingRight); return { h: bs.map((b) => Math.round(b.height)).join('/'), w: bs.map((b) => Math.round(b.width)).join('/'), tTop: Math.round(t.top + scrollY), tLeft: Math.round(t.left), customLeft: c ? Math.round(c.left) : null, customRight: c ? Math.round(c.right) : null, customTop: c ? Math.round(c.top + scrollY) : null, inner: Math.round(cr.right - pad), doc: document.documentElement.scrollHeight, row: Math.round(document.querySelector('.pp-row').getBoundingClientRect().top + scrollY) }; });
+      const geo = () => pg.evaluate(() => { const bs = [...document.querySelectorAll('.impact-window[aria-label="Production basis"] button')].map((b) => b.getBoundingClientRect()); const t = document.querySelector('.impact-window').getBoundingClientRect(), c = document.querySelector('.impact-days')?.getBoundingClientRect(), card = document.querySelector('.tcs-section'), cr = card.getBoundingClientRect(), pad = parseFloat(getComputedStyle(card).paddingRight); return { h: bs.map((b) => Math.round(b.height)).join('/'), w: bs.map((b) => Math.round(b.width)).join('/'), tTop: Math.round(t.top + scrollY), tLeft: Math.round(t.left), customLeft: c ? Math.round(c.left) : null, customRight: c ? Math.round(c.right) : null, customTop: c ? Math.round(c.top + scrollY) : null, inner: Math.round(cr.right - pad), doc: document.documentElement.scrollHeight, row: Math.round(document.querySelector('.pp-row').getBoundingClientRect().top + scrollY) }; });
       const geoSeason = await geo();
       // Stationary (2026-12-07): with the toggle mid-screen, choosing a basis whose statistics still have to load must not move the viewport (the results used to collapse to a one-line message and the browser clamped the scroll).
       await pg.evaluate(() => scrollBy(0, document.querySelector('.impact-window').getBoundingClientRect().top - 300));
@@ -2105,18 +2557,19 @@ try {
       if (JSON.stringify([await gamesOf(pg, out), await gamesOf(pg, inc)]) !== JSON.stringify(gamesBefore)) fail('trade lab: changing the production basis changed the remaining games');
       if (await pg.evaluate(() => window.__moved) || JSON.stringify(await stillPos()) !== JSON.stringify(posBefore)) fail(`trade lab at ${width}px: choosing Last Season moved the viewport ${JSON.stringify([posBefore, await stillPos()])}`);
       await checkA('Last Season', out, 'out', 0, { last: true }); await checkA('Last Season', inc, 'in', 0, { last: true });
-      await basisBtns.filter({ hasText: /^Custom$/ }).click();
-      const days = pg.getByLabel('Custom production days');
+      await basisBtns.filter({ hasText: /^Last X Days$/ }).click();
+      const days = pg.getByLabel('Last X Days: number of days');
       await days.waitFor({ timeout: 10_000 });
-      // Layout (2026-12-07): the toggle stays one row of one-line, constant-size buttons and the day count sits to its right inside the card, whichever basis is chosen; nothing moves.
+      // Layout (2026-12-07): the toggle stays one row of one-line, constant-size buttons and the day count sits to its right inside the card, whichever basis is chosen; nothing moves on a wide screen. On a phone (2026-12-10) the day count / dates take their own row only when chosen (no blank row is reserved), so the toggle never moves but the results below it do.
       await pg.waitForTimeout(500);
       const geoCustom = await geo();
       if (await pg.evaluate(() => window.__moved)) fail(`trade lab at ${width}px: choosing Custom moved the viewport`);
-      if (!/^3\d\/3\d\/3\d$/.test(geoCustom.h) || geoCustom.w !== geoSeason.w || geoCustom.tTop !== geoSeason.tTop || geoCustom.tLeft !== geoSeason.tLeft) fail(`trade lab at ${width}px: the basis toggle changed size or wrapped with Custom selected ${JSON.stringify([geoSeason, geoCustom])}`);
-      if (geoCustom.row !== geoSeason.row || geoCustom.doc !== geoSeason.doc) fail(`trade lab at ${width}px: choosing Custom moved the page ${JSON.stringify([geoSeason, geoCustom])}`);
-      if (geoCustom.customLeft < geoCustom.tLeft + 100 || geoCustom.customTop > geoCustom.tTop + 2 || (width >= 390 && geoCustom.customRight > geoCustom.inner)) fail(`trade lab at ${width}px: the day count is not on the toggle's row, to its right, inside the card ${JSON.stringify(geoCustom)}`);
+      if (!/^((2[89]|3\d)\/){3}(2[89]|3\d)$/.test(geoCustom.h) || geoCustom.w !== geoSeason.w || geoCustom.tTop !== geoSeason.tTop || geoCustom.tLeft !== geoSeason.tLeft) fail(`trade lab at ${width}px: the basis toggle changed size or wrapped with Custom selected ${JSON.stringify([geoSeason, geoCustom])}`);
+      if (width >= 700 && (geoCustom.row !== geoSeason.row || geoCustom.doc !== geoSeason.doc)) fail(`trade lab at ${width}px: choosing Custom moved the page ${JSON.stringify([geoSeason, geoCustom])}`);
+      // Option A (2026-12-10): on a wide screen the day count sits to the right of the one-row toggle; on a phone the toggle is a 2x2 grid with the day count in a row below it, inside the card.
+      if ((width >= 700 ? geoCustom.customLeft < geoCustom.tLeft + 100 || geoCustom.customTop > geoCustom.tTop + 2 : geoCustom.customTop < geoCustom.tTop + 60) || geoCustom.customRight > geoCustom.inner) fail(`trade lab at ${width}px: the day count is not beside (wide) or below (phone) the toggle, inside the card ${JSON.stringify(geoCustom)}`);
       if ((await days.inputValue()) !== '30') fail(`trade lab: the Custom box starts at ${await days.inputValue()}, not 30`);
-      if (!/^Last\s+Days$/.test((await pg.locator('.impact-custom').innerText()).replace(/\s+/g, ' ').trim())) fail(`trade lab: the Custom box reads ${JSON.stringify(await pg.locator('.impact-custom').innerText())}, not Last [30] Days`);
+      if (!/^Last\s+days$/.test((await pg.locator('.impact-days').innerText()).replace(/\s+/g, ' ').trim())) fail(`trade lab: the Last X Days box reads ${JSON.stringify(await pg.locator('.impact-days').innerText())}, not Last [30] days`);
       await days.fill('15');
       await pg.waitForFunction(() => document.querySelector('.impact-basis')?.textContent?.includes('last 15 days'), null, { timeout: 10_000 });
       await pg.waitForTimeout(500);
@@ -2134,15 +2587,35 @@ try {
       await pg.waitForFunction(() => document.querySelector('.impact-basis')?.textContent?.includes('last 15 days'), null, { timeout: 10_000 });
       // The count is kept while another basis is chosen and Custom comes back.
       await basisBtns.filter({ hasText: /^Season$/ }).click();
-      if (await pg.getByLabel('Custom production days').count()) fail('trade lab: the Custom box stayed after choosing Season');
-      await basisBtns.filter({ hasText: /^Custom$/ }).click();
-      if ((await pg.getByLabel('Custom production days').inputValue()) !== '15') fail('trade lab: the Custom day count was not kept while another basis was chosen');
+      if (await pg.getByLabel('Last X Days: number of days').count()) fail('trade lab: the Custom box stayed after choosing Season');
+      await basisBtns.filter({ hasText: /^Last X Days$/ }).click();
+      if ((await pg.getByLabel('Last X Days: number of days').inputValue()) !== '15') fail('trade lab: the Custom day count was not kept while another basis was chosen');
       await pg.getByRole('button', { name: 'Edit Trade' }).click();
       await pg.locator('.tl-build-grid').waitFor({ timeout: 10_000 });
       if (!(await pg.locator('.check-row', { hasText: nameOf(out) }).first().locator('input[type=checkbox]').isChecked()) || !(await pg.locator('.tl-add .check-row', { hasText: nameOf(inc) }).count())) fail('trade lab: Edit Trade lost the selected players');
       await simulate(pg);
-      if ((await basisBtns.filter({ hasText: /^Custom$/ }).getAttribute('aria-pressed')) !== 'true' || (await pg.getByLabel('Custom production days').inputValue()) !== '15') fail('trade lab: the production basis or the Custom count was not kept across Edit Trade');
+      if ((await basisBtns.filter({ hasText: /^Last X Days$/ }).getAttribute('aria-pressed')) !== 'true' || (await pg.getByLabel('Last X Days: number of days').inputValue()) !== '15') fail('trade lab: the production basis or the Custom count was not kept across Edit Trade');
       await basisBtns.filter({ hasText: /^Season$/ }).click();
+      // Custom Range (2026-12-10): two labelled date inputs inside the card (no sideways scroll, 16px text on phones), an end date after the latest complete night is marked and not applied, and
+      // choosing it moves nothing on the page.
+      {
+        const docBefore = await geo();
+        await basisBtns.filter({ hasText: /^Custom Range$/ }).click();
+        const fromIn = pg.getByLabel('Custom Range: from date'), toIn = pg.getByLabel('Custom Range: to date');
+        await fromIn.waitFor({ timeout: 10_000 });
+        await pg.waitForTimeout(500);
+        const box = await pg.evaluate(() => {
+          const card = document.querySelector('.tcs-section').getBoundingClientRect(), pad = parseFloat(getComputedStyle(document.querySelector('.tcs-section')).paddingRight);
+          return ['from', 'to'].map((k) => { const e = document.querySelector(`input[aria-label="Custom Range: ${k} date"]`), r = e.getBoundingClientRect(); return { h: Math.round(r.height), right: Math.round(r.right), inner: Math.round(card.right - pad), fs: parseFloat(getComputedStyle(e).fontSize), max: e.max }; }).concat([{ over: document.documentElement.scrollWidth - innerWidth }]);
+        });
+        if (box.slice(0, 2).some((b) => b.h < 32 || b.right > b.inner + 1 || (width <= 600 && b.fs < 16) || !/^\d{4}-\d{2}-\d{2}$/.test(b.max))) fail(`trade lab at ${width}px: the Custom Range inputs ${JSON.stringify(box)}`);
+        if (box[2].over > 1) fail(`trade lab at ${width}px: Custom Range makes the page scroll sideways`);
+        const docRange = await geo();
+        if (width >= 700 && (docRange.doc !== docBefore.doc || docRange.row !== docBefore.row)) fail(`trade lab at ${width}px: choosing Custom Range moved the page ${JSON.stringify([docBefore, docRange])}`);
+        await toIn.fill('2999-01-01');
+        if ((await toIn.getAttribute('aria-invalid')) !== 'true') fail('trade lab: a Custom Range end date after the latest complete night is not marked invalid');
+        await basisBtns.filter({ hasText: /^Season$/ }).click();
+      }
       // Remaining games only (This Week is Monday-Sunday and its past days must not count; Next Week is entirely future).
       if (width === 1280) {
         // Trade Lab opens on Playoffs -> Full Playoffs (2026-12-06): the results are for the whole playoff window, with real games and projected totals, not This Week's possible zeros.
@@ -2190,7 +2663,71 @@ try {
       }
       const goalieRows = await pg.locator('.ts-player', { hasText: nameOf(gk[0]) }).first().innerText();
       if (/game|est\./.test(goalieRows) || /—/.test(goalieRows)) fail(`trade lab: a goalie row shows more than his name: ${JSON.stringify(goalieRows)}`);
-      if (await pg.locator('.tl-results').getByText(/SV%|GAA|est\./).count()) fail('trade lab: goalie production is shown');
+      // Goalie categories (2026-12-20) appear only as reference columns (actual totals, marked not projected); nothing is projected for a goalie.
+      if (await pg.locator('.tl-results').getByText(/est\./).count()) fail('trade lab: goalie production is projected');
+      if (!(await pg.locator('.tl-results [data-goalie-note]').count()) || !(await pg.locator('.tl-results [data-not-projected]').count())) fail('trade lab: goalie categories are not shown as not-projected reference columns');
+      // Player adjustments (PP-003, 2026-12-28): one pencil per skater and none for a goalie, every scheduled game listed, a correction and a rate of his own that change only the simulated trade, survive a reload, and are reset apart from each other.
+      {
+        await pg.getByRole('button', { name: 'Playoffs', exact: true }).click();
+        await pg.getByRole('button', { name: 'Full Playoffs', exact: true }).click();
+        await pg.waitForFunction(() => document.querySelector('.impact-basis')?.textContent?.includes('remaining in Full Playoffs') && !document.querySelector('[aria-busy="true"]'), null, { timeout: 30_000 });
+        const at = `trade lab adjustments at ${width}px`;
+        const heads = await pg.locator('.ts-label').allInnerTexts();
+        if (heads.join('|').toLowerCase() !== 'outgoing players|incoming players') fail(`${at}: the sides are named ${heads}`);
+        if ((await pg.locator('.trade-summary .mp-open').count()) !== 4) fail(`${at}: expected a pencil for each of the four skaters and none for the goalies`);
+        const store = () => pg.evaluate((k) => JSON.parse(localStorage.getItem(k)), siteKey);
+        const sorted = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : Array.isArray(v) ? v.map(sorted) : v);
+        const others = async () => JSON.stringify(sorted({ ...(await store()), tradeSim: 0 }));
+        const until = async (ok, what) => { for (let i = 0; i < 40; i++) { if (ok((await store()).tradeSim)) return; await pg.waitForTimeout(100); } fail(`${at}: ${what}`); };
+        const wide = async (what) => { if ((await pg.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)) > 0) fail(`${at}: ${what} scrolls sideways`); };
+        const outG = () => pg.locator('tbody tr[data-side="out"] td[data-cat="G"]').innerText();
+        const before = await others(), was = await outG();
+        await wide('the results');
+        // a correction of one game: goals of the first of all his scheduled games
+        await pg.getByRole('button', { name: `Edit Projections for ${nameOf(sk[0])}`, exact: true }).click();
+        await pg.locator('.mpj-game.open .mpj-tile').first().waitFor({ timeout: 30_000 });
+        const listed = await pg.locator('.mpj-game').count(), all = teamGames(sk[0], { start: '2027-02-22', end: '2027-04-04' }).filter((d) => d >= from).length;
+        if (listed !== all) fail(`${at}: ${listed} games are listed, the schedule has ${all}`);
+        if (await pg.locator('.periodbar').isVisible()) fail(`${at}: the period selector is shown over an adjustments page`);
+        await wide('the corrections page');
+        await pg.locator('.mpj-game.open .mpj-tile[data-cat="g"] .mpj-open').click();
+        await pg.locator('.mpj-tile.editing input').fill('40.25');
+        await pg.locator('.mpj-commit').click();
+        await pg.locator('.mpj-back').click();
+        await pg.locator('.pp-row').first().waitFor({ timeout: 30_000 });
+        const fixed = await outG();
+        if (!(num(fixed) > num(was) + 30)) fail(`${at}: the total did not follow the correction (${was} → ${fixed})`);
+        // a rate of his own, staged while the other side is looked at
+        await pg.getByRole('button', { name: 'Set Player Production Rates', exact: true }).click();
+        await pg.getByLabel(`Production Timeframe for ${nameOf(sk[0])}`).selectOption('last-season');
+        await wide('the rates page');
+        await pg.getByRole('button', { name: 'Incoming Players', exact: true }).click();
+        if ((await pg.locator('.ipa-row').count()) !== 2) fail(`${at}: the incoming skaters are not listed`);
+        await pg.getByRole('button', { name: 'Outgoing Players', exact: true }).click();
+        if ((await pg.getByLabel(`Production Timeframe for ${nameOf(sk[0])}`).inputValue()) !== 'last-season') fail(`${at}: an unsaved rate was lost by switching sides`);
+        // Another tab asks in the page itself, never in a browser pop-up (which a browser may suppress: the tab then did nothing, 2026-12-29); Cancel stays with the unsaved rate.
+        const ask = pg.getByRole('alertdialog');
+        await pg.evaluate(() => { window.confirm = () => false; });
+        await pg.locator('.areas .area', { hasText: 'Teams' }).click();
+        if (!(await ask.innerText()).includes('Your player production rate adjustments have not been saved.')) fail(`${at}: going to another tab did not ask about the unsaved rate`);
+        await ask.getByRole('button', { name: 'Cancel', exact: true }).click();
+        if (!pg.url().endsWith('#trades') || (await pg.getByLabel(`Production Timeframe for ${nameOf(sk[0])}`).inputValue()) !== 'last-season') fail(`${at}: staying lost the page or the unsaved rate`);
+        await pg.locator('.mpj-back').click();
+        if (!(await ask.innerText()).includes('Your player production rate adjustments have not been saved.')) fail(`${at}: the unsaved question is wrong`);
+        await ask.getByRole('button', { name: 'Save', exact: true }).click();
+        await until((t) => t.playerRates && t.projections, 'the adjustments were not saved');
+        if ((await others()) !== before) fail(`${at}: an adjustment changed something other than the simulated trade`);
+        await pg.reload({ waitUntil: 'domcontentloaded' });
+        await pg.locator('.pp-row').first().waitFor({ timeout: 60_000 });
+        await until((t) => t.playerRates && t.projections, 'the adjustments were not kept after a reload');
+        for (const [name, gone, kept] of [['Reset Player Production Rates', 'playerRates', 'projections'], ['Reset All Stat Adjustments', 'projections', null]]) {
+          await pg.getByRole('button', { name, exact: true }).click();
+          await ask.getByRole('button', { name: 'Reset', exact: true }).click();
+          await until((t) => !t[gone] && (!kept || t[kept]), `${name} cleared the wrong adjustments`);
+        }
+        await pg.waitForFunction((v) => document.querySelector('tbody tr[data-side="out"] td[data-cat="G"]')?.innerText === v, was, { timeout: 30_000 }).catch(() => fail(`${at}: the resets did not bring the original total back`));
+        console.log(`${at} OK: ${was} → ${fixed} → ${was} goals, ${listed} games listed`);
+      }
       // A goalie-only trade has nothing to project.
       await pg.getByRole('button', { name: 'Edit Trade' }).click();
       await pg.locator('.tl-build-grid').waitFor({ timeout: 10_000 });
@@ -2225,8 +2762,8 @@ try {
         await pg.getByPlaceholder('Find a player to add…').fill(byNhl.get(Number(no1[0].slice(4))).name);
         await pg.keyboard.press('ArrowDown'); await pg.keyboard.press('Enter');
         await simulate(pg);
-        await pg.locator('.impact-window[aria-label="Production basis"] button', { hasText: /^Custom$/ }).click();
-        await pg.getByLabel('Custom production days').fill('1');
+        await pg.locator('.impact-window[aria-label="Production basis"] button', { hasText: /^Last X Days$/ }).click();
+        await pg.getByLabel('Last X Days: number of days').fill('1');
         await pg.waitForFunction(() => document.querySelector('.tl-production')?.textContent?.includes('no games in the last 1 day'), null, { timeout: 10_000 });
         const r = (await rows(pg)).find((x) => x.cat === 'A');
         if (!/n\/a/.test(r.inn) || !/n\/a/.test(r.inLines[0])) fail(`trade lab: a player with no Custom games reads ${JSON.stringify([r.inn, r.inLines])}, not n/a`);
@@ -2274,9 +2811,9 @@ try {
           await pg.locator('.suggest li.already-added').waitFor({ timeout: 10_000 }).catch(() => fail('availability: Trade Lab Add hides MacKinnon (on the roster) instead of naming him'));
           await addP(pg, sk[2]);
           await simulate(pg);
-          await pg.locator('.impact-window[aria-label="Production basis"] button', { hasText: /^Custom$/ }).click();
-          await pg.getByLabel('Custom production days').fill('50');
-          await pg.waitForFunction(() => /Custom rate \(last 50 days/.test(document.querySelector('.tl-production')?.textContent ?? ''), null, { timeout: 15_000 });
+          await pg.locator('.impact-window[aria-label="Production basis"] button', { hasText: /^Last X Days$/ }).click();
+          await pg.getByLabel('Last X Days: number of days').fill('50');
+          await pg.waitForFunction(() => /Last X Days rate \(last 50 days/.test(document.querySelector('.tl-production')?.textContent ?? ''), null, { timeout: 15_000 });
           const f = JSON.parse(await (await fetch(`${base}data/gamelogs/${mack.nhlId}.json`)).text());
           const to = rater.gamesThrough, fromD = addDays(to, -49);
           const played = f.games.filter((r) => r[4] === 'p' && r[0] >= fromD && r[0] <= to);
@@ -2312,7 +2849,7 @@ try {
       await grp.first().waitFor({ timeout: 15_000 });
       await pg.waitForFunction(() => document.querySelectorAll('.impact-window[aria-label="Production basis"] button').length === 1, null, { timeout: 10_000 }).catch(() => fail(`trade lab: before the season the bases offered are ${[]}`));
       if ((await grp.allTextContents()).join() !== 'Last Season' || (await grp.first().getAttribute('aria-pressed')) !== 'true') fail(`trade lab: before the season the production bases are ${await grp.allTextContents()}`);
-      if (await pg.getByLabel('Custom production days').count()) fail('trade lab: the Custom box shows before the season');
+      if (await pg.getByLabel('Last X Days: number of days').count()) fail('trade lab: the Custom box shows before the season');
       await ctx.close();
       console.log('trade lab production basis OK: Season default, Last Season and Custom (Last [30] Days, 1 to 365 whole days, kept across bases and Edit Trade) match the published statistics and game logs, no games in the window reads n/a, remaining games unchanged, before the season only Last Season is offered');
     }
@@ -2321,7 +2858,7 @@ try {
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
       await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, seeded]);
       const pg = await ctx.newPage();
-      for (const route of ['rankings', 'grid', 'lineup', 'trades', 'evaluator', 'player-rankings', 'roster', 'league-settings']) {
+      for (const route of ['rankings', 'grid', 'lineup', 'trades', 'player-rankings', 'roster', 'league-settings']) {
         await pg.goto(`${base}#${route}`, { waitUntil: 'domcontentloaded' });
         await pg.waitForTimeout(1200);
         if (await pg.locator('.info-btn, .infotip, [role=tooltip]').count()) fail(`an info icon or tooltip is shown on #${route}`);
@@ -2330,6 +2867,548 @@ try {
       await ctx.close();
     }
     console.log('trade lab OK: builder (Drop = the whole roster on the page, Add = search, no inner scroll area, Simulate Trade needs an add and a drop) and results (Games in Your Lineup Current / Proposed / Change matching the table; Projected Production = rate x each player\'s own remaining games, each player\'s calculation line, multi-player totals equal to the sum of the players; goalies named with nothing after the name and never projected; 15D and 7D windows change production but not games, no-7D-games player reads n/a; remaining games on This Week / Next Week; Edit Trade keeps the selection and the window); no info icons anywhere; no sideways scrolling at 1280, 390 and 360px; the saved roster is untouched');
+  }
+
+  // Add New Opponent reachability (2026-12-22): the sticky stage bar used to cover the two opponent choices on short or narrow phones, so a tap landed on Set Lineups. On phones the bar now scrolls with the page.
+  // A real tap is a click at the button's own coordinates with no scrolling first: the first tap must flip the choice, again and again, and nothing else (no stage change) may receive it.
+  {
+    const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
+    const seeded = { ...saved, periodsReviewed: true, matchup: undefined, tradeSim: undefined, league: { ...saved.league, rosterSize: Math.max(saved.league?.rosterSize ?? 0, saved.roster.length + 8, 12) } };
+    for (const [w, h] of [[390, 844], [360, 640], [320, 568], [390, 500], [560, 700]]) {
+      const ctx = await browser.newContext({ viewport: { width: w, height: h }, hasTouch: true });
+      await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, seeded]);
+      const pg = await ctx.newPage();
+      await pg.goto(`${base}#matchup`, { waitUntil: 'domcontentloaded' });
+      await pg.getByRole('button', { name: 'Add New Opponent' }).waitFor({ timeout: 30_000 });
+      const stage = () => pg.evaluate(() => [...document.querySelectorAll('.mp-stages button[aria-pressed=true]')].map((b) => b.textContent.trim()).join('|'));
+      const before = await stage();
+      const tap = async (name) => {
+        const b = pg.getByRole('button', { name, exact: true });
+        // The previous choice scrolls the page a frame or more later (2026-12-23): measure only once that has stopped, or the click lands where the button was. The tap itself still scrolls nothing.
+        await pg.waitForFunction(() => new Promise((done) => { let last = scrollY, same = 0; const frame = () => { if (scrollY === last) { if (++same >= 6) return done(true); } else { same = 0; last = scrollY; } requestAnimationFrame(frame); }; requestAnimationFrame(frame); }), null, { timeout: 10_000 });
+        const r = await b.evaluate((el) => { const x = el.getBoundingClientRect(); const hit = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2); return { x: x.left + x.width / 2, y: x.top + x.height / 2, vh: innerHeight, top: x.top, bottom: x.bottom, self: hit === el || el.contains(hit), hit: hit?.className?.toString() ?? hit?.tagName }; });
+        if (r.bottom > r.vh || r.top < 0) { await b.evaluate((el) => el.scrollIntoView({ block: 'center' })); return tap(name); } // off screen: the user scrolls to it first, then taps
+        if (!r.self) fail(`${name} at ${w}x${h} is covered by "${r.hit}" at its own coordinates`);
+        await pg.mouse.click(r.x, r.y);
+        return r;
+      };
+      for (const [name, other] of [['Add New Opponent', 'Select Existing Opponent'], ['Select Existing Opponent', 'Add New Opponent'], ['Add New Opponent', 'Select Existing Opponent'], ['Add New Opponent', 'Select Existing Opponent']]) {
+        const tapped = await tap(name);
+        if ((await pg.getByRole('button', { name, exact: true }).getAttribute('aria-pressed')) !== 'true') fail(`the tap on ${name} at ${w}x${h} did not choose it ${JSON.stringify({ tapped, now: await pg.evaluate(() => ({ sy: scrollY, vh: innerHeight, over: document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.className?.toString() })) })}`);
+        if ((await pg.getByRole('button', { name: other, exact: true }).getAttribute('aria-pressed')) === 'true') fail(`${other} stayed chosen after ${name} at ${w}x${h}`);
+        if (name === 'Add New Opponent' && !(await pg.getByLabel('Opponent name').count())) fail(`Add New Opponent at ${w}x${h} did not show the opponent name field`);
+      }
+      if ((await stage()) !== before) fail(`a tap on the opponent choices changed the stage at ${w}x${h} (${before} → ${await stage()})`);
+      if (w <= 560 && (await pg.evaluate(() => getComputedStyle(document.querySelector('.mp .tl-cta')).position)) !== 'static') fail(`the Matchup Planner stage bar is sticky on a ${w}px phone`);
+      await ctx.close();
+    }
+    console.log('Add New Opponent reachability OK: at 390x844, 360x640, 320x568, 390x500 and 560x700 a coordinate tap flips Add New / Select Existing Opponent every time, nothing covers them and the stage does not change');
+  }
+  // R1 (2026-12-28): the planner opened while My Team is empty gets My Team's players by itself once there are some, and a working roster the user cleared stays empty.
+  {
+    const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
+    const names = JSON.parse(await (await fetch(`${base}data/players.json`)).text()).players.filter((p) => p.nhlId !== undefined && !p.positions?.includes('G')).slice(0, 2).map((p) => p.name);
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, { ...saved, periodsReviewed: true, roster: [], rosterEvents: undefined, txLog: undefined, manual: {}, matchup: undefined, matchupScenarios: undefined, tradeSim: undefined }]);
+    const pg = await ctx.newPage();
+    // Players on My Team / on the planner's copy today: a player dropped by a dated event stays in the saved list.
+    const sizes = (k) => { const s = JSON.parse(localStorage.getItem(k)); const n = (t, ev) => (t ?? []).filter((e) => (ev ?? []).filter((x) => x.playerId === e.playerId).at(-1)?.status !== 'out').length; return `${n(s.roster, s.rosterEvents)}/${n(s.matchup?.me?.roster, s.matchup?.me?.events)}`; };
+    const until = async (want) => {
+      let now;
+      for (let i = 0; i < 60; i++) { now = await pg.evaluate(sizes, siteKey); if (now === want) return; await pg.waitForTimeout(250); }
+      fail(`R1: My Team / planner roster sizes are ${now}, not ${want}`);
+    };
+    const planner = async () => { await pg.evaluate(() => { location.hash = '#matchup'; }); await pg.locator('.mp-side').getByRole('button', { name: 'My Team' }).click({ timeout: 30_000 }); };
+    const addToMyTeam = async (name) => {
+      await pg.evaluate(() => { location.hash = '#roster'; });
+      const box = pg.getByPlaceholder(/Add a player/).first();
+      const folded = pg.locator('.roster-head').getByRole('button', { name: 'Add Players', exact: true });
+      await box.or(folded).first().waitFor({ timeout: 30_000 }); // the page shows one or the other
+      if (!(await box.isVisible())) await folded.click();
+      await box.fill(name);
+      await pg.locator('.suggest li', { hasText: name }).first().click();
+    };
+    await pg.goto(`${base}#matchup`, { waitUntil: 'domcontentloaded' });
+    await until('0/0');
+    await addToMyTeam(names[0]);
+    await until('1/0');
+    await planner();
+    await until('1/1');
+    if (await pg.getByRole('button', { name: 'Sync from My Team' }).count()) fail('R1: Sync from My Team is offered right after the automatic copy');
+    await pg.getByRole('button', { name: 'Clear Roster' }).click();
+    await pg.getByRole('alertdialog').getByRole('button', { name: 'Remove All' }).click();
+    await until('1/0');
+    await addToMyTeam(names[1]);
+    await until('2/0');
+    await planner();
+    await pg.getByRole('button', { name: 'Sync from My Team' }).waitFor({ timeout: 10_000 });
+    await pg.reload({ waitUntil: 'domcontentloaded' });
+    await pg.locator('.mp-side').getByRole('button', { name: 'My Team' }).click({ timeout: 30_000 });
+    await until('2/0');
+    await ctx.close();
+    console.log('matchup empty My Team copy OK: filled by itself once My Team has players; a roster the user cleared stays empty, after a reload too, with Sync offered');
+  }
+  // Matchup Planner (2026-12-10, Testing): three stages (opponent roster, opponent daily lineup, results), This Week default, last simulation kept across navigation and refresh. Runs in throwaway
+  // browser contexts on this site's own origin; nothing is sent anywhere.
+  {
+    const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
+    const players = JSON.parse(await (await fetch(`${base}data/players.json`)).text()).players;
+    const mine = new Set(saved.roster.map((r) => r.playerId));
+    const oppNames = players.filter((p) => p.nhlId !== undefined && !p.positions?.includes('G') && !mine.has(`nhl-${p.nhlId}`)).slice(0, 6).map((p) => p.name);
+    // The planner's working rosters obey the league's roster size (2026-12-22): leave room for the hypothetical additions below.
+    const seeded = { ...saved, periodsReviewed: true, matchup: undefined, tradeSim: undefined, league: { ...saved.league, rosterSize: Math.max(saved.league?.rosterSize ?? 0, saved.roster.length + 8, 12) } };
+    for (const [w, h] of [[1280, 900], [390, 844], [360, 800]]) {
+      const ctx = await browser.newContext({ viewport: { width: w, height: h } });
+      await ctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, seeded]);
+      const pg = await ctx.newPage();
+      const errors = [];
+      pg.on('pageerror', (e) => errors.push(String(e)));
+      const overflow = async (what) => { const o = await pg.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth); if (o > 0) fail(`matchup ${what} at ${w}px scrolls sideways by ${o}px`); };
+      await pg.goto(`${base}#matchup`, { waitUntil: 'domcontentloaded' });
+      await pg.getByRole('button', { name: 'Add New Opponent' }).waitFor({ timeout: 30_000 });
+      const areas = (await pg.locator('.areas .area').allInnerTexts()).map((t) => t.replace(/\s*!$/, '').replace(/\s+/g, ' ').trim());
+      if (areas.join('|') !== 'Games Optimizer|Stats Normalizer|Matchup Planner|Trade Lab|Teams|Settings') fail(`matchup ${w}px: areas ${areas.join(', ')}`);
+      const d = await pg.evaluate(() => ({ h1: [...document.querySelectorAll('h1')].map((x) => x.textContent), title: document.title, period: document.querySelector('.periodbar')?.innerText ?? '', stages: [...document.querySelectorAll('.mp-stages button')].map((b) => b.textContent.trim()) }));
+      if (d.h1.length !== 1 || d.h1[0] !== 'Matchup Planner' || d.title !== 'Matchup Planner · Playoff Planner') fail(`matchup heading/title: ${JSON.stringify(d.h1)} ${d.title}`);
+      if (d.stages.join('|') !== 'Rosters|Lineups|Matchup Projections') fail(`matchup stages: ${d.stages}`);
+      if (/Full Playoffs/.test(d.period)) fail('Full Playoffs is offered in the Matchup Planner');
+      if (!(await pg.locator('.periodbar .segmented button[aria-pressed=true], .periodbar .segmented .on, .periodbar .segmented .active').filter({ hasText: 'This Week' }).count())) fail('the Matchup Planner does not open on This Week');
+      if (await pg.getByRole('button', { name: 'Matchup Projections', exact: true }).isEnabled()) fail('Matchup Projections is available before anything is simulated');
+      // Stage 1 (2026-12-21): with no opponent selected there are two clear choices instead of the empty roster editor; no opponent-name input; the roster tools open folded.
+      if (!(await pg.getByRole('button', { name: 'Select Existing Opponent' }).count())) fail('the opponent screen has no Select Existing Opponent choice');
+      if (await pg.getByPlaceholder(/(Add|Find) a player/).count() || (await pg.getByLabel('Opponent name').count())) fail('the opponent screen shows the roster editor or a name input before an opponent is chosen');
+      if ((await pg.locator('.tl-top-head .mp-new').count()) !== 1 || (await pg.locator('.mp-nav .mp-new').count())) fail('New Matchup is not in the title row on the roster stage');
+      {
+        const sw = await pg.evaluate(() => { const e = document.querySelector('.mp-side'), p = e?.parentElement; return e && p ? { shaded: e.getBoundingClientRect().width, page: p.getBoundingClientRect().width } : null; });
+        if (!sw || sw.shaded > sw.page - 40) fail(`the My Team / Opponent shading stretches across the page: ${JSON.stringify(sw)}`);
+      }
+      {
+        const bt = await pg.evaluate(() => { const r = [...document.querySelectorAll('.mp-choice-actions button')].map((b) => { const x = b.getBoundingClientRect(); const c = getComputedStyle(b); return { text: b.textContent, top: Math.round(x.top), w: Math.round(x.width), bg: c.backgroundColor, border: c.borderTopWidth }; }); return r; });
+        if (bt.length !== 2 || bt[0].text !== 'Add New Opponent' || bt[1].text !== 'Select Existing Opponent') fail(`matchup ${w}px: the opponent choices are ${JSON.stringify(bt)}`);
+        if (bt[0].top !== bt[1].top || Math.abs(bt[0].w - bt[1].w) > 1 || bt[0].bg !== bt[1].bg || bt[0].border === '0px') fail(`matchup ${w}px: the opponent choices are not equal outlined buttons on one row: ${JSON.stringify(bt)}`);
+        if (bt[0].bg === 'rgb(11, 107, 203)') fail(`matchup ${w}px: the opponent choices are filled with the primary colour: ${bt[0].bg}`);
+      }
+      await pg.getByRole('button', { name: 'Add New Opponent' }).click();
+      if (await pg.getByLabel('Saved Opponent Team').count()) fail('Add New Opponent shows the saved-team picker');
+      // 2026-12-22: Add New Opponent has a compact name field; the name reaches the team switcher, and a blank name goes back to the generic word.
+      {
+        const nameField = pg.getByLabel('Opponent name');
+        if ((await nameField.count()) !== 1) fail(`matchup ${w}px: Add New Opponent shows ${await nameField.count()} name fields`);
+        await nameField.fill('Smoke Rivals');
+        if (!(await pg.locator('.mp-side button').filter({ hasText: 'Smoke Rivals' }).count())) fail(`matchup ${w}px: the typed opponent name is not on the team switcher`);
+        await overflow('opponent name');
+        await nameField.fill('');
+        if ((await pg.locator('.mp-side button').allInnerTexts()).join('|') !== 'My Team|Opponent') fail(`matchup ${w}px: a blank opponent name did not return to "Opponent"`);
+      }
+      if (await pg.getByPlaceholder(/(Add|Find) a player/).count()) fail('the opponent roster opened with the add tools already open');
+      // 2026-12-22: both choices stay visible and switch the same area, in either direction.
+      for (const [click, other] of [['Select Existing Opponent', 'Add New Opponent'], ['Add New Opponent', 'Select Existing Opponent']]) {
+        await pg.getByRole('button', { name: click, exact: true }).click();
+        if (!(await pg.getByRole('button', { name: other, exact: true }).count()) || !(await pg.getByRole('button', { name: click, exact: true }).count())) fail(`matchup ${w}px: an opponent choice disappeared after ${click}`);
+      }
+      if (!(await pg.getByRole('button', { name: 'Add Players' }).count())) fail('switching back to Add New Opponent did not show the roster editor');
+      await pg.getByRole('button', { name: 'Add Players' }).click();
+      const mineName = (players.find((p) => `nhl-${p.nhlId}` === saved.roster[0].playerId) ?? {}).name;
+      for (const n of oppNames) {
+        const search = pg.getByPlaceholder(/(Add|Find) a player/).first();
+        await search.fill(n);
+        await search.press('Enter');
+        await pg.waitForTimeout(150);
+      }
+      if (mineName && (await pg.locator('.mp').getByText(mineName, { exact: true }).count())) fail('the Matchup Planner opponent roster stage shows the user\'s own roster');
+      await overflow('roster stage');
+      // Stage 2: the opponent's lineup editor (the opponent's players can be starred; no IR controls; no "NHL games this day" disclosure, 2026-12-10).
+      await pg.getByRole('button', { name: 'Lineups', exact: true }).click();
+      await pg.getByLabel(/^Lineup for/).first().waitFor({ timeout: 10_000 });
+      if (!(await pg.getByLabel(/^Preferred:/).count())) fail('the Matchup Planner lineup stage has no star control for the opponent\'s players');
+      // Scheduled-games-fit summary (2026-12-22): the Games Optimizer's headline and Skaters / Goalies facts appear in Matchup Planner itself, for the team shown.
+      {
+        const fit = await pg.locator('.mp .lu-summary').first().innerText();
+        if (!/\d+ of \d+\s*scheduled games fit .+ lineup/.test(fit) || !/Skaters \d+\/\d+ · Goalies \d+\/\d+/.test(fit)) fail(`matchup ${w}px: the lineup stage has no scheduled-games-fit summary: ${JSON.stringify(fit)}`);
+        await overflow('games-fit summary');
+      }
+      if (await pg.locator('.lu-nhl').count() || (await pg.getByText(/NHL games this day/).count())) fail('the Matchup Planner lineup stage shows the NHL games disclosure');
+      {
+        const starLabel = await pg.getByLabel(/^Preferred:/).first().getAttribute('aria-label');
+        const star = pg.getByLabel(starLabel, { exact: true }).first();
+        const was = await star.getAttribute('aria-pressed');
+        await star.click();
+        const now = await pg.evaluate((k) => JSON.parse(localStorage.getItem(k)).matchup.opponent.roster.filter((e) => e.preferred).length, siteKey);
+        if (was === 'true' ? now !== 0 : now !== 1) fail(`starring an opponent player did not change the opponent roster (${now} starred)`);
+        await pg.getByLabel(starLabel, { exact: true }).first().click(); // back to how it was
+      }
+      // The move list (2026-12-22): a player's position opens where they can go and who is there; one tap saves, with no game-loss text and no confirmation; the seat they left stays empty.
+      {
+        const row = pg.locator('.lu-starters .lu-main').first();
+        const [who, at] = [(await row.locator('.name-link').first().innerText()).trim(), (await row.locator('.lu-pos').innerText()).trim()];
+        const empties = await pg.locator('.lu-starters .lu-noone').count();
+        await row.locator('.lu-pos').click();
+        const sheet = pg.locator('.sheet');
+        await sheet.locator('.lu-dest').first().waitFor({ timeout: 10_000 });
+        const list = await sheet.locator('.lu-dests').innerText();
+        if (/Replace|Give up|Gain|instead|game\)/.test(list) || (await sheet.getByRole('button', { name: 'Confirm' }).count())) fail(`matchup ${w}px: the move list still shows consequences: ${JSON.stringify(list)}`);
+        if ((await sheet.locator('.lu-dest-now .lu-pos').innerText()).trim() !== at) fail(`matchup ${w}px: the move list does not mark ${who}'s current position ${at}`);
+        const wide = await sheet.evaluate((e) => e.scrollWidth - e.clientWidth);
+        if (wide > 0) fail(`matchup ${w}px: the move list scrolls sideways by ${wide}px`);
+        await overflow('move list');
+        await sheet.getByRole('button', { name: 'BE — Bench', exact: true }).click();
+        await sheet.waitFor({ state: 'detached', timeout: 10_000 });
+        if ((await pg.locator('.lu-starters .lu-noone').count()) !== empties + 1) fail(`matchup ${w}px: moving ${who} to BE did not leave exactly one more empty position`);
+        if (!(await pg.locator('.lu-bench .lu-main').filter({ hasText: who }).count())) fail(`matchup ${w}px: ${who} is not on the bench after BE`);
+        // Filling the empty spot shows no game gain (2026-12-22).
+        const fill = pg.getByRole('button', { name: /^Empty .+ slot: choose a bench player$/ }).first();
+        if (await fill.count()) {
+          await fill.click();
+          if (/Adds a game/.test(await sheet.innerText())) fail(`matchup ${w}px: the empty-spot list still says what a player adds`);
+          await sheet.getByRole('button', { name: 'Close' }).click();
+        }
+        await pg.getByRole('button', { name: 'Reset to automatic', exact: true }).click();
+      }
+      await overflow('lineup stage');
+      // Four options on every stage; the My Team / Opponent switch is the same control in the same place on Rosters and Lineups and changes the team in place (2026-12-21). No detours out of the planner.
+      if ((await pg.locator('.mp-nav button').allInnerTexts()).join('|') !== 'Rosters|Lineups|Matchup Projections' || (await pg.locator('.tl-top-head .mp-new').count()) !== 1) fail('the Matchup Planner navigation is not the three stages with New Matchup in the title row on the lineup stage');
+      {
+        const switchAt = () => pg.evaluate(() => { const e = document.querySelector('.mp-side'); const r = e?.getBoundingClientRect(); return e ? { labels: [...e.querySelectorAll('button')].map((b) => b.textContent), top: Math.round(r.top + window.scrollY), left: Math.round(r.left) } : null; });
+        const onLineups = await switchAt();
+        if (!onLineups || onLineups.labels.join('|') !== 'My Team|Opponent') fail(`matchup ${w}px: the My Team / Opponent switch is missing on Lineups: ${JSON.stringify(onLineups)}`);
+        if (await pg.getByRole('button', { name: /My Set Lineup|My Team →/ }).count()) fail('the Matchup Planner still offers a detour link to My Team or Games Optimizer');
+        const stable = (k) => pg.evaluate((key) => { const v = JSON.parse(localStorage.getItem(key)); return JSON.stringify({ roster: v.roster, manual: v.manual, rosterEvents: v.rosterEvents }); }, k);
+        const savedBefore = await stable(siteKey);
+        await pg.getByRole('button', { name: 'My Team', exact: true }).click();
+        if ((await pg.locator('.mp-stages button[aria-pressed="true"]').allInnerTexts()).join() !== 'Lineups') fail('switching to My Team left the Lineups page');
+        if (mineName && !(await pg.locator('.mp').getByText(mineName, { exact: true }).count())) fail(`matchup ${w}px: My Team's lineup does not show the user's own player ${mineName}`);
+        if (!(await pg.getByLabel(/^Preferred:/).count())) fail('My Team\'s hypothetical lineup has no star controls');
+        // a hypothetical addition on My Team: it joins My Team's working roster only, never the saved roster or the opponent's pool
+        const search = pg.getByPlaceholder('Find a player to add…');
+        await search.fill(oppNames[0]);
+        await search.press('Enter');
+        await pg.waitForTimeout(200);
+        const mine = await pg.evaluate((k) => { const v = JSON.parse(localStorage.getItem(k)); return { me: v.matchup.me.roster?.length ?? 0, saved: v.roster.length, opp: v.matchup.opponent.roster.length }; }, siteKey);
+        if (mine.me !== mine.saved + 1 || (await stable(siteKey)) !== savedBefore) fail(`matchup ${w}px: a hypothetical My Team addition changed the saved roster or was not kept (${JSON.stringify(mine)})`);
+        // Rosters shows My Team's copy with the same switch in the same place
+        await pg.getByRole('button', { name: 'Rosters', exact: true }).click();
+        if (mineName) await pg.locator('.mp').getByText(mineName, { exact: true }).first().waitFor({ timeout: 10_000 }).catch(() => fail('Rosters with My Team does not list the user\'s own players'));
+        if (await pg.getByPlaceholder(/(Add|Find) a player/).count()) fail('My Team\'s Add Players opened unprompted');
+        const onRosters = await switchAt();
+        if (!onRosters || onRosters.top !== onLineups.top || onRosters.left !== onLineups.left) fail(`matchup ${w}px: the switch moved between Lineups and Rosters: ${JSON.stringify([onLineups, onRosters])}`);
+        await overflow('my team roster stage');
+        await pg.getByRole('button', { name: 'Opponent', exact: true }).click();
+        if (await pg.getByPlaceholder(/(Add|Find) a player/).count()) fail('Add Players is open after switching teams');
+        if (!(await pg.locator('.mp').getByText(oppNames[0], { exact: true }).count())) fail('switching back to the opponent lost its roster');
+        await pg.getByRole('button', { name: 'Lineups', exact: true }).click();
+        await pg.getByLabel(/^Lineup for/).first().waitFor({ timeout: 10_000 });
+      }
+      // Stage 3: simulate, results only.
+      await pg.getByRole('button', { name: 'Simulate Matchup' }).click();
+      await pg.getByRole('heading', { name: 'Matchup Projections' }).waitFor({ timeout: 30_000 });
+      if (await pg.getByLabel('Opponent name').count()) fail('the results page shows the roster input');
+      {
+        // Saved scenarios live inside the planner: save the matchup, see it listed and marked as the open scenario.
+        const bar = pg.getByRole('region', { name: 'Saved scenarios' });
+        if (!(await bar.count())) fail(`matchup ${w}px: the Saved scenarios control is missing from the results page`);
+        const buttons = () => bar.locator('.mp-sc-actions button').allInnerTexts();
+        const first = (await buttons()).join('|');
+        if (first !== 'Saved Scenarios (0)|Save') fail(`matchup ${w}px: the buttons of a matchup never saved are ${first}`);
+        // New Matchup shares the title's row on the right; the stages have the row beneath to themselves.
+        const top = await pg.evaluate(() => { const r = (q) => document.querySelector(q).getBoundingClientRect(); const [h, n, s, box] = ['.mp-results .tl-top-head h2', '.mp-results .tl-top-head .mp-new', '.mp-results .mp-stages', '.mp-results .tl-top-head'].map(r); return { sameRow: n.top < h.bottom && h.top < n.bottom && h.right <= n.left, right: Math.abs(n.right - box.right) <= 1, left: Math.abs(h.left - box.left) <= 1, below: s.top >= Math.max(h.bottom, n.bottom), full: Math.abs(s.width - box.width) <= 1, news: document.querySelectorAll('.mp-new').length }; });
+        if (!top.sameRow || !top.right || !top.left || !top.below || !top.full || top.news !== 1) fail(`matchup ${w}px: the Matchup Projections title row is wrong ${JSON.stringify(top)}`);
+        await bar.getByRole('button', { name: 'Save', exact: true }).first().click();
+        const nameIn = bar.getByRole('textbox').first();
+        await nameIn.fill(`Smoke scenario ${w}`);
+        await bar.getByRole('button', { name: 'Save', exact: true }).last().click();
+        await bar.getByText(`Smoke scenario ${w}`).first().waitFor({ timeout: 10_000 });
+        if (!(await bar.getByText('Saved', { exact: true }).count())) fail(`matchup ${w}px: the saved scenario is not marked Saved`);
+        if ((await buttons()).join('|') !== 'Saved Scenarios (1)|Save As') fail(`matchup ${w}px: the buttons of a saved matchup are ${await buttons()}`);
+        await overflow('saved scenarios bar');
+        // Sorting (PP-021): a compact dropdown between the button and the open list, Last Saved by default; a row is the name, then its created and saved days.
+        const toggle = bar.getByRole('button', { name: /^Saved Scenarios/ });
+        await toggle.click();
+        const sorts = bar.getByLabel('Sort by');
+        const sorting = await sorts.evaluate((e) => { const r = (x) => x.getBoundingClientRect(), box = e.closest('.mp-sc'); return { value: e.value, options: [...e.options].map((o) => o.text).join(), between: r(e).top >= r(box.querySelector('.mp-sc-bar')).bottom && r(e).bottom <= r(box.querySelector('.mp-sc-list')).top, compact: r(e.closest('.mp-sc-sort')).width < 230, font: getComputedStyle(e.parentElement).fontSize, row: [...box.querySelector('.mp-sc-open').children].map((x) => x.textContent).join('|') }; });
+        if (sorting.value !== 'saved' || sorting.options !== 'Last Saved,Date Created,Name (A–Z)' || !sorting.between || !sorting.compact || sorting.font !== '13.5px' || !new RegExp(`^Smoke scenario ${w}\\|Created \\w{3} \\d+ · Saved \\w{3} \\d+\\|Open$`).test(sorting.row)) fail(`matchup ${w}px: the scenario sort is wrong ${JSON.stringify(sorting)}`);
+        await overflow('the saved scenarios list');
+        await toggle.click();
+      }
+      if (await pg.getByText(/not your league’s official score|Your Roster Changes|Opponent Roster Changes/).count()) fail('removed matchup copy is still shown');
+      {
+        await pg.locator('.tcs-section .tcs-table').first().waitFor({ timeout: 30_000 });
+        const hs = await pg.locator('.tcs-section .tl-card-head h3').allInnerTexts();
+        if (hs.join('|') !== 'Projected Production Rate|Projected Production') fail(`matchup ${w}px: results section headings ${hs}`);
+        if (await pg.locator('.mp-results .tl-lead').count()) fail('the results still show the period / opponent summary line');
+        if (!(await pg.getByText('For accurate matchup projections, set both teams’ lineups for every day of the matchup, including past days.', { exact: true }).isVisible())) fail('the results do not show the lineup disclaimer');
+        const order = await pg.evaluate(() => { const t = [...document.querySelectorAll('.tcs-section .tl-card-head')]; const rate = t[0].querySelector('.impact-window'), tbl = document.querySelector('.tcs-section .tcs-table'); return { rateFirst: !!rate && t[0].getBoundingClientRect().top < t[1].getBoundingClientRect().top, tableBelow: !!tbl && t[1].getBoundingClientRect().bottom <= tbl.getBoundingClientRect().top + 1 }; });
+        if (!order.rateFirst || !order.tableBelow) fail(`matchup ${w}px: the production sections are out of order ${JSON.stringify(order)}`);
+      }
+      await overflow('results');
+      // 2026-12-10: the global period bar is at the top of the results too; every scoreboard category opens its calculation; the production choice survives leaving the planner and coming back.
+      {
+        const bar = await pg.evaluate(() => { const b = document.querySelector('.periodbar'), h = [...document.querySelectorAll('h2')].find((e) => e.textContent === 'Matchup Projections'); return { modes: b ? [...b.querySelectorAll('.mode-toggle button')].map((x) => x.textContent) : [], above: !!(b && h && (b.compareDocumentPosition(h) & Node.DOCUMENT_POSITION_FOLLOWING)) }; });
+        if (bar.modes.join('|') !== 'This Week|Next Week|Playoffs|Custom' || !bar.above) fail(`matchup ${w}px: the global period bar is not at the top of the results: ${JSON.stringify(bar)}`);
+        await pg.locator('.tcs-table tr.tcs-head button.tcs-cat').first().waitFor({ timeout: 60_000 }).catch(() => fail(`matchup ${w}px: the scoreboard did not load its categories`)); // the heading shows before the player statistics load
+        const heads = await pg.locator('.tcs-table tr.tcs-head button.tcs-cat').count();
+        if (heads < 8) fail(`matchup ${w}px: only ${heads} scoreboard categories open a breakdown`);
+        await pg.locator('.tcs-table tr.tcs-head th.tcs-ref button.tcs-cat').first().click();
+        const bd = await pg.locator('#mp-breakdown .pp-cat').innerText();
+        if (!bd.endsWith('*') || !(await pg.locator('#mp-breakdown').innerText()).includes('Not projected')) fail(`matchup ${w}px: a goalie category did not open its breakdown (${bd})`);
+        const sides = await pg.locator('.tcs-table tbody tr[data-side] th.tcs-names').allInnerTexts();
+        const myName = (await pg.evaluate((k) => JSON.parse(localStorage.getItem(k)).teamName, siteKey)) || 'My Team';
+        if (sides[0].trim() !== myName) fail(`matchup ${w}px: the user's team is not listed first: ${sides}`);
+        await overflow('results with a breakdown open');
+        // 2026-12-11: the scoreboard needs no scrolling where it fits (it is wide enough to fit from ~850px; phones use the stacked layout), the breakdown is side by side on a desktop and stacked on a phone, and the record counts every category.
+        {
+          const g = await pg.evaluate(() => { const t = document.querySelector('.tcs'), s = [...document.querySelectorAll('#mp-breakdown .mp-bd-sides > .pp-side')].map((e) => e.getBoundingClientRect()); const rec = document.querySelector('.tcs-recc')?.textContent ?? ''; return { scroll: t.scrollWidth - t.clientWidth, side: s.length === 2 && Math.abs(s[0].top - s[1].top) < 2 && s[0].left < s[1].left, stacked: s.length === 2 && s[1].top > s[0].top + 10, rec, cats: document.querySelectorAll('.tcs-table tr.tcs-head th.tcs-num').length }; });
+          if (g.scroll > 1) fail(`matchup ${w}px: the scoreboard scrolls sideways by ${g.scroll}px although it should fit`);
+          if (w >= 900 && !g.side) fail(`matchup ${w}px: the breakdown teams are not side by side`);
+          if (w < 900 && !g.stacked) fail(`matchup ${w}px: the breakdown teams are not stacked`);
+          const m = /^(\d+)–(\d+)–(\d+)(?: · (\d+) NP)?$/.exec(g.rec.trim());
+          if (!m || Number(m[1]) + Number(m[2]) + Number(m[3]) + Number(m[4] ?? 0) !== g.cats) fail(`matchup ${w}px: the record "${g.rec}" does not account for all ${g.cats} categories`);
+        }
+        await pg.locator('.impact-window button', { hasText: 'Last Season' }).click();
+        await pg.locator('.areas .area', { hasText: 'Trade Lab' }).click();
+        await pg.locator('.areas .area', { hasText: 'Matchup Planner' }).click();
+        await pg.getByRole('heading', { name: 'Matchup Projections' }).waitFor({ timeout: 30_000 });
+        const kept = await pg.locator('.impact-window button[aria-pressed="true"]').allInnerTexts();
+        if (kept.join() !== 'Last Season') fail(`matchup ${w}px: the production-rate choice was reset after leaving and returning: ${kept}`);
+        await pg.locator('.impact-window button', { hasText: 'Season' }).first().click();
+      }
+      // Manual projection edits (PP-001, 2026-12-23): a skater's pencil opens his projected games in three-column tiles; his calculation opens nothing (2026-12-24); an edit recalculates this scenario's totals only, survives a reload, and Restore undoes it. The name still opens the Player Card.
+      {
+        const store = () => pg.evaluate((k) => JSON.parse(localStorage.getItem(k)), siteKey);
+        const rest = (v) => JSON.stringify({ ...v, matchup: { ...v.matchup, projections: 0 } });
+        const total = () => pg.locator('#mp-breakdown .pp-in .pp-total b').innerText();
+        await pg.locator('.tcs-table tr.tcs-head button.tcs-cat').first().waitFor({ timeout: 60_000 });
+        if (await pg.locator('.mp-cats, #mp-breakdown [aria-label="Category"]').count()) fail(`matchup ${w}px: the removed category toggle is back`);
+        // 2026-12-24: a number leads to its own team's calculation, a label to both.
+        for (const side of ['in', 'out', '']) {
+          const b = pg.locator(side ? `.tcs-table tr[data-side="${side}"] td.tcs-num button` : '.tcs-table tr.tcs-head button.tcs-cat').first();
+          const text = side ? await b.innerText() : '';
+          await b.click();
+          const at = () => pg.evaluate(() => { const t = document.activeElement?.closest('[data-breakdown]'), r = t?.getBoundingClientRect(); return { key: t?.dataset.breakdown, line: t && getComputedStyle(t).outlineStyle, total: t?.querySelector('.pp-total b')?.textContent, seen: !!r && r.top < innerHeight - 40 && r.bottom > 60 }; });
+          let k;
+          for (let i = 0; i < 20 && !(k = await at()).seen; i++) await pg.waitForTimeout(150);
+          if (!k.key || !k.seen || k.line !== 'none' || (side ? !k.key.startsWith(`${side}:`) || k.total !== text : k.key.includes(':'))) fail(`matchup ${w}px: selecting ${side ? `the ${side} number ${text}` : 'a label'} led to the wrong place ${JSON.stringify(k)}`);
+        }
+        // Only a week with games still to play has projections (the real schedule decides).
+        if (!(await pg.locator('#mp-breakdown .pp-in .mp-open').count())) console.log(`matchup projections ${w}px: no projected games left in this period; the editor was not checked`);
+        else {
+          const line = pg.locator('#mp-breakdown .pp-in .mp-skater').first();
+          await line.locator('.name-link').click();
+          await pg.locator('[role="dialog"]').waitFor({ timeout: 10_000 });
+          if (await pg.locator('.mpj').count()) fail(`matchup projections ${w}px: a player's name opened the projections instead of the Player Card`);
+          await pg.keyboard.press('Escape');
+          await pg.locator('[role="dialog"]').waitFor({ state: 'detached', timeout: 10_000 });
+          await line.locator('.pp-calc').click();
+          if (await pg.locator('.mpj').count()) fail(`matchup projections ${w}px: the calculation opened the projections`);
+          const before = await store(), was = await total();
+          await line.locator('.mp-open').click();
+          await pg.locator('.mpj-game.open .mpj-tile').first().waitFor({ timeout: 30_000 });
+          const g = await pg.evaluate((scored) => { const t = [...document.querySelectorAll('.mpj-game.open .mpj-tile')], r = t.map((e) => e.getBoundingClientRect()); return { open: document.querySelectorAll('.mpj-game.open').length, first: document.querySelector('.mpj-game').classList.contains('open'), tiles: t.length, missing: scored.filter((c) => !t.some((e) => e.dataset.cat === c)), cols: new Set(r.map((x) => Math.round(x.left))).size, widths: Math.max(...r.map((x) => x.width)) - Math.min(...r.map((x) => x.width)), clipped: t.filter((e) => e.scrollWidth > e.clientWidth + 1).length, inputs: document.querySelectorAll('.mpj input').length }; }, before.scoring.skater);
+          if (g.open !== 1 || !g.first || g.missing.length || g.tiles > before.scoring.skater.length + 6 || g.cols !== 3 || g.widths > 1 || g.clipped || g.inputs) fail(`matchup projections ${w}px: the tile grid is wrong ${JSON.stringify(g)}`);
+          await overflow('matchup projections');
+          // 2026-12-23: statistics calculated from others (points, power-play points, and Goals / Assists when the league needs their even-strength, power-play and short-handed parts) are shown but never open; every other tile does.
+          const der = await pg.evaluate(() => { const calc = new Set(['pts', 'ppp', 'shp', 'stpg', 'stpa', 'stp', 'def']); for (const [total, part] of [['g', 'evg'], ['a', 'eva']]) if (document.querySelector(`.mpj-game.open .mpj-tile[data-cat="${part}"]`)) calc.add(total); return [...document.querySelectorAll('.mpj-game.open .mpj-tile')].filter((t) => calc.has(t.dataset.cat) === !!t.querySelector('button')).map((t) => t.dataset.cat); });
+          if (der.length) fail(`matchup projections ${w}px: wrong tiles can be edited: ${der}`);
+          const tile = pg.locator('.mpj-game.open .mpj-tile').first(), two = pg.locator('.mpj-game.open .mpj-tile:has(.mpj-open, input)').nth(1);
+          const put = async (t, v) => {
+            await t.locator('.mpj-open').click();
+            await t.locator('input').fill(v);
+          };
+          const commit = pg.locator('.mpj-commit');
+          if ((await pg.locator('.mpj-bar button').allInnerTexts()).join() !== '‹ Back,Reset Stat Adjustments,Save') fail(`matchup projections ${w}px: the action row is wrong`);
+          // 2026-12-25: one editor at a time, everything staged until the page's Save; what cannot be used is listed once under the header, and Save leads to the first problem.
+          await put(tile, 'abc');
+          await put(two, '');
+          if ((await pg.locator('.mpj input').count()) !== 1 || (await tile.locator('.mpj-value').innerText()) !== 'abc') fail(`matchup projections ${w}px: opening another editor did not close the first and keep its text`);
+          if (await pg.locator('.mpj-errors').count()) fail(`matchup projections ${w}px: values were called wrong before Save`);
+          await commit.click();
+          await pg.locator('.mpj-errors').waitFor({ timeout: 10_000 });
+          const wrong = await pg.locator('.mpj-errors li').allInnerTexts();
+          if (wrong.length !== 2 || !wrong[0].endsWith(': Enter a valid number.') || !wrong[1].endsWith(': Enter a value.') || (await pg.locator('.mpj-tile.invalid').count()) !== 2) fail(`matchup projections ${w}px: the validation summary is wrong ${JSON.stringify(wrong)}`);
+          if (!(await tile.locator('input').evaluate((e) => { const r = e.getBoundingClientRect(); return e === document.activeElement && r.top > 0 && r.bottom < innerHeight; }))) fail(`matchup projections ${w}px: Save did not lead to the first invalid value`);
+          if ((await store()).matchup.projections) fail(`matchup projections ${w}px: something was saved with invalid values staged`);
+          await overflow('the validation summary');
+          await tile.locator('input').fill('40.25');
+          if ((await pg.locator('.mpj-errors li').count()) !== 1) fail(`matchup projections ${w}px: a corrected value is still listed`);
+          await two.locator('.mpj-restore').click();
+          if (await pg.locator('.mpj-errors, .mpj-tile.invalid').count()) fail(`matchup projections ${w}px: the summary stayed after everything was corrected`);
+          await pg.locator('.mpj-back').click();
+          await pg.getByRole('alertdialog').getByRole('button', { name: 'Cancel', exact: true }).click();
+          await overflow('matchup projections, editing');
+          await commit.click();
+          if ((await tile.locator('.mpj-value').innerText()) !== '40.25') fail(`matchup projections ${w}px: the saved value is not shown`);
+          await pg.locator('.mpj-back').click();
+          await pg.locator('#mp-breakdown').waitFor({ timeout: 10_000 });
+          const now = await total();
+          if (!(Number(now) > Number(was) + 30)) fail(`matchup projections ${w}px: the team total did not follow the edit (${was} → ${now})`);
+          await until(async () => !!(await store()).matchup.projections, `matchup projections ${w}px: the edit was not saved`);
+          if (rest(await store()) !== rest(before)) fail(`matchup projections ${w}px: an edit changed something other than the working scenario's projections`);
+          await pg.reload({ waitUntil: 'domcontentloaded' });
+          await pg.locator('#mp-breakdown .pp-in .mp-open').first().waitFor({ timeout: 60_000 });
+          if ((await total()) !== now) fail(`matchup projections ${w}px: the edit was not kept after a reload`);
+          // The two resets (2026-12-25): one player's on his own page, everyone's in the row above the production rate (2026-12-26). Each asks first; Cancel keeps the edit, confirming removes edits only and turns the button off.
+          const player = await pg.locator('#mp-breakdown .pp-in .mp-skater').first().locator('.name-link').innerText();
+          for (const [own, name, title] of [[true, 'Reset Stat Adjustments', `Reset ${player}’s Stat Adjustments?`], [false, 'Reset All Stat Adjustments', 'Reset All Manual Stat Adjustments?']]) {
+            if (own) await pg.locator('#mp-breakdown .pp-in .mp-open').first().click();
+            const all = pg.getByRole('button', { name, exact: true });
+            await all.waitFor({ timeout: 30_000 });
+            const ask = pg.getByRole('alertdialog', { name: title });
+            const edited = JSON.stringify((await store()).matchup.projections);
+            // A reload may store the same data in another key order, so this comparison ignores the order.
+            const sorted = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : Array.isArray(v) ? v.map(sorted) : v);
+            const others = (v) => JSON.stringify(sorted({ ...v, matchup: { ...v.matchup, projections: 0 } }));
+            const prior = others(await store());
+            await all.click();
+            await ask.waitFor({ timeout: 10_000 });
+            await overflow(`the ${name} confirmation`);
+            await ask.getByRole('button', { name: 'Cancel', exact: true }).click();
+            await ask.waitFor({ state: 'detached', timeout: 10_000 });
+            if (JSON.stringify((await store()).matchup.projections) !== edited) fail(`matchup projections ${w}px: Cancel did not keep the edits`);
+            await all.click();
+            await ask.getByRole('button', { name: 'Reset', exact: true }).click();
+            await until(async () => !(await store()).matchup.projections, `matchup projections ${w}px: ${name} left edits saved`);
+            if (!(await all.isDisabled()) || (await pg.locator('.mpj-restore').count())) fail(`matchup projections ${w}px: ${name} left an edit on screen`);
+            if (others(await store()) !== prior) fail(`matchup projections ${w}px: ${name} changed something other than the edits`);
+            if (own) {
+              await put(tile, '40.25'); // edit again, for the reset of everyone
+              await commit.click();
+              await pg.locator('.mpj-back').click();
+              await pg.locator('#mp-breakdown').waitFor({ timeout: 10_000 });
+              await until(async () => !!(await store()).matchup.projections, `matchup projections ${w}px: the second edit was not saved`);
+            }
+          }
+          if ((await total()) !== was) fail(`matchup projections ${w}px: the resets did not bring the original total back`);
+          await pg.locator('#mp-breakdown .pp-in .mp-open').first().click();
+          await put(tile, '40.25');
+          await commit.click();
+          await pg.locator('.mpj-restore').first().click();
+          await commit.click();
+          await pg.locator('.mpj-back').click();
+          await pg.locator('#mp-breakdown').waitFor({ timeout: 10_000 });
+          if ((await total()) !== was) fail(`matchup projections ${w}px: Restore did not bring the original total back`);
+          await until(async () => !(await store()).matchup.projections, `matchup projections ${w}px: the restored edit is still saved`);
+          // Individual Player Production Rates (PP-002, 2026-12-24): one button as wide as the timeframe selector opens a page of its own; choices are staged until Save, stored for that player alone, kept after a reload, and reset after a confirmation.
+          {
+            const first = () => pg.locator('#mp-breakdown .pp-in .mp-skater').first();
+            const box = await first().evaluate((li) => { li.scrollIntoView({ block: 'center' }); const p = li.querySelector('.mp-open').getBoundingClientRect(); return { height: li.getBoundingClientRect().height, target: [p.width, p.height], icon: li.querySelector('.mp-open svg').getBoundingClientRect().width, hit: !!document.elementFromPoint(p.left + p.width / 2, p.top + p.height / 2)?.closest('.mp-open') }; });
+            const phone = w <= 480;
+            if (box.height > (phone ? 38 : 20) || box.target[0] < (phone ? 44 : 34) || box.target[1] < (phone ? 34 : 18) || box.icon < (phone ? 19 : 16) || !box.hit) fail(`player adjustments ${w}px: the pencil is wrong ${JSON.stringify(box)}`);
+            if (await pg.locator('.mp-trend').count()) fail(`player adjustments ${w}px: the Trend icons are back`);
+            const id = await first().locator('.mp-open').getAttribute('data-projections');
+            const others = () => pg.locator('#mp-breakdown .mp-skater').evaluateAll((l, x) => l.filter((li) => li.querySelector('.mp-open').dataset.projections !== x).map((li) => li.textContent).sort().join('|'), id);
+            const were = await others(), stored = await store();
+            const way = pg.getByRole('button', { name: 'Set Player Production Rates', exact: true });
+            const fit = await pg.evaluate(() => { const [a, b] = ['.mp-rate .impact-window', '.mp-adjust'].map((q) => document.querySelector(q).getBoundingClientRect()); return Math.abs(a.left - b.left) < 1 && Math.abs(a.width - b.width) < 1 && b.top >= a.bottom && b.top - a.bottom < 16; });
+            if (!fit) fail(`player adjustments ${w}px: the button does not line up under the timeframe selector`);
+            const open = async () => {
+              await way.click();
+              await pg.locator('.ipa').waitFor({ timeout: 10_000 });
+            };
+            const mine = pg.locator(`.ipa-team[data-side="in"] [data-player="${id}"] select`);
+            const save = pg.locator('.mpj-commit');
+            const reset = pg.getByRole('button', { name: 'Reset Player Production Rates', exact: true });
+            // The matchup's two resets (2026-12-26): one row directly above the production rate, rates left, stats right, whole labels.
+            const pair = await pg.evaluate(() => { const b = [...document.querySelectorAll('.mp-resets button')], r = b.map((e) => e.getBoundingClientRect()), row = document.querySelector('.mp-resets'); return { text: b.map((e) => e.textContent).join(), above: row.nextElementSibling?.querySelector('h3')?.textContent, side: r[0].top === r[1].top && r[0].right < r[1].left && r[1].right <= row.getBoundingClientRect().right + 1, cut: b.some((e) => e.scrollWidth > e.clientWidth || e.scrollHeight > e.clientHeight), font: parseFloat(getComputedStyle(b[0]).fontSize) }; });
+            if (pair.text !== 'Reset Player Production Rates,Reset All Stat Adjustments' || pair.above !== 'Projected Production Rate' || !pair.side || pair.cut || pair.font < 13) fail(`player adjustments ${w}px: the reset row is wrong ${JSON.stringify(pair)}`);
+            const back = pg.locator('.ipa .mpj-back');
+            const ask = pg.getByRole('alertdialog');
+            const home = () => pg.locator('#mp-breakdown').waitFor({ timeout: 60_000 });
+            await open();
+            if ((await pg.locator('.mpj-bar button').allInnerTexts()).join() !== '‹ Back,Save') fail(`player adjustments ${w}px: the action row is wrong`);
+            if ((await mine.locator('option').allInnerTexts()).join() !== 'Matchup Default,Season,Last Season,Last X Days,Custom Range') fail(`player adjustments ${w}px: the options are wrong`);
+            const teams = pg.locator('.ipa-teams button');
+            const names = await teams.allInnerTexts();
+            if (names[0] !== ((await store()).teamName || 'My Team') || (await teams.nth(0).getAttribute('aria-pressed')) !== 'true') fail(`player adjustments ${w}px: the user's team is not first and selected: ${names}`);
+            const row = pg.locator(`.ipa-team[data-side="in"] [data-player="${id}"]`);
+            const tall = async () => Math.round((await row.boundingBox()).height);
+            const height = await tall();
+            for (const option of ['Last X Days', 'Custom Range', 'Last Season']) {
+              await mine.selectOption({ label: option });
+              if ((await tall()) !== height || height > 50) fail(`player adjustments ${w}px: ${option} makes the player's row ${await tall()}px high (it was ${height}px)`);
+              const spill = await row.locator('.ipa-rate').evaluate((e) => { const b = e.getBoundingClientRect(); return [...e.querySelectorAll('input')].filter((x) => { const r = x.getBoundingClientRect(); return r.left < b.left || r.right > b.right || r.top < b.top || r.bottom > b.bottom; }).length; });
+              if (spill) fail(`player adjustments ${w}px: ${option} has inputs outside its dropdown`);
+              await overflow(`Individual Player Production Rates, ${option}`);
+            }
+            await teams.nth(1).click(); // the other team, and back: the choice is still staged
+            if (await row.count()) fail(`player adjustments ${w}px: the switch did not change the team`);
+            await overflow('the opponent on Individual Player Production Rates');
+            await teams.nth(0).click();
+            if ((await mine.inputValue()) !== 'last-season') fail(`player adjustments ${w}px: switching teams lost a staged choice`);
+            if ((await store()).matchup.playerRates) fail(`player adjustments ${w}px: a choice was kept before Save`);
+            await back.click();
+            await overflow('the unsaved changes dialog');
+            await ask.getByRole('button', { name: 'Discard', exact: true }).click();
+            await home();
+            if ((await store()).matchup.playerRates || (await total()) !== was) fail(`player adjustments ${w}px: Discard kept a choice`);
+            await open();
+            await mine.selectOption({ label: 'Last Season' });
+            await save.click();
+            await until(async () => (await store()).matchup.playerRates?.me?.[id]?.basis === 'last-season', `player adjustments ${w}px: the choice was not saved`);
+            await back.click(); // nothing unsaved: no question
+            await home();
+            await until(async () => !(await pg.locator('.mp-hint[role="status"]').count()), `player adjustments ${w}px: the statistics never loaded`);
+            if ((await others()) !== were) fail(`player adjustments ${w}px: another player's projection changed`);
+            const strip = (v) => JSON.stringify({ ...v, matchup: { ...v.matchup, playerRates: 0, projections: 0 } });
+            if (strip(await store()) !== strip(stored)) fail(`player adjustments ${w}px: something other than the player's timeframe was changed`);
+            await pg.reload({ waitUntil: 'domcontentloaded' });
+            await home();
+            await open();
+            if ((await mine.inputValue()) !== 'last-season') fail(`player adjustments ${w}px: it was not kept after a reload`);
+            if (await reset.count()) fail(`player adjustments ${w}px: the reset of every player is back on this page`);
+            await back.click();
+            await home();
+            await reset.click();
+            await overflow('the reset dialog');
+            await ask.getByRole('button', { name: 'Cancel', exact: true }).click();
+            if (!(await store()).matchup.playerRates) fail(`player adjustments ${w}px: Cancel reset the players`);
+            await reset.click();
+            await ask.getByRole('button', { name: 'Reset', exact: true }).click();
+            await until(async () => !(await store()).matchup.playerRates, `player adjustments ${w}px: the reset left a record`);
+            if ((await total()) !== was || (await others()) !== were) fail(`player adjustments ${w}px: the matchup's figures did not come back`);
+            console.log(`player adjustments ${w}px OK: staged, discarded, saved for one player, kept after reload, reset`);
+          }
+          // 2026-12-23: a rostered skater outside the lineup (bench or IR) can be edited too; it is not counted and moves nobody.
+          const bench = pg.locator('#mp-breakdown .mp-off .mp-open');
+          const others = await bench.count();
+          if (others) {
+            await bench.first().click();
+            const t = pg.locator('.mpj-game.open .mpj-tile').first();
+            await t.locator('.mpj-open').click();
+            await t.locator('input').fill('30.5');
+            await commit.click();
+            await pg.locator('.mpj-back').click();
+            await pg.locator('#mp-breakdown').waitFor({ timeout: 10_000 });
+            await until(async () => !!(await store()).matchup.projections, `matchup projections ${w}px: a bench player's edit was not saved`);
+            if ((await total()) !== was || rest(await store()) !== rest(before)) fail(`matchup projections ${w}px: editing a player outside the lineup changed a total, a lineup or a roster`);
+            await bench.first().click();
+            await pg.locator('.mpj-restore').first().click();
+            await commit.click();
+            await pg.locator('.mpj-back').click();
+            await pg.locator('#mp-breakdown').waitFor({ timeout: 10_000 });
+          }
+          console.log(`matchup projections ${w}px OK: ${others} skaters outside the lineup listed; ${g.tiles} tiles in three columns, edit ${was} → ${now}, kept after reload, restored; saved scenarios and everything else unchanged`);
+        }
+      }
+      // Leaving and returning (and a refresh) lands on the same results; editing keeps them, flagged, until simulated again.
+      await pg.goto(`${base}#rankings`, { waitUntil: 'domcontentloaded' });
+      await pg.goto(`${base}#matchup`, { waitUntil: 'domcontentloaded' });
+      await pg.getByRole('heading', { name: 'Matchup Projections' }).waitFor({ timeout: 30_000 });
+      await pg.reload({ waitUntil: 'domcontentloaded' });
+      await pg.getByRole('heading', { name: 'Matchup Projections' }).waitFor({ timeout: 30_000 });
+      if (w === 1280) {
+        await pg.getByRole('button', { name: 'Rosters', exact: true }).click();
+        await pg.getByRole('button', { name: 'Drop', exact: true }).first().click();
+        await pg.getByRole('button', { name: 'Matchup Projections', exact: true }).click();
+        if (!(await pg.locator('.tl-pending').count())) fail('edited matchup inputs replaced the last results or were not flagged');
+        await pg.getByRole('button', { name: 'Simulate Again' }).click();
+        await pg.locator('.tl-pending').waitFor({ state: 'detached', timeout: 30_000 });
+        if (await pg.locator('.tl-pending').count()) fail('Simulate Again left the results flagged as changed');
+        const own = await pg.evaluate((k) => { const v = JSON.parse(localStorage.getItem(k)); return JSON.stringify({ roster: v.roster, manual: v.manual }); }, siteKey);
+        if (own !== JSON.stringify({ roster: saved.roster, manual: saved.manual })) fail('the Matchup Planner changed the saved roster or Games Optimizer lineups');
+      }
+      if (errors.length) fail(`matchup page errors: ${errors.join('; ')}`);
+      await ctx.close();
+    }
+    console.log('matchup planner OK: two-choice opponent screen (no name input, tools folded), New Matchup in the title row, three stages (Rosters, Lineups, Matchup Projections) with one My Team / Opponent switch in the same place on both pages (hypothetical My Team copy kept apart from the saved roster, no detour links) with New Matchup, This Week default, name with spaces, opponent-only roster and lineup (opponent stars, no IR controls, no NHL games disclosure), results-only page, last simulation kept across navigation and refresh, edits flagged until Simulate Again, saved roster and Games Optimizer lineups unchanged, no sideways scrolling at 1280, 390 and 360px');
   }
 
   // A sideways swipe that starts on a name scrolls the table and does not open a card (real touch gestures through the DevTools protocol).
@@ -2341,6 +3420,7 @@ try {
     const cdp = await ctx.newCDPSession(pg);
     await pg.goto(`${base}#evaluator`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
+    await pg.waitForTimeout(1500); // the table settles (data, then sticky copies) before a touch gesture starts
     const link = pg.locator('.eval-table tbody:not(.pinned-rows) tr .name-link').first();
     await link.scrollIntoViewIfNeeded();
     const box = await link.boundingBox();
@@ -2360,7 +3440,7 @@ try {
     console.log('player card swipe OK: a sideways swipe starting on a name scrolls the table and opens no card');
   }
 
-  // POS RK (2026-12-02): after PR on Player Rankings and My Players (not on My Roster): one rank per position listed next to the name, in that order (the normalized position ranks on a
+  // POS RK (2026-12-02): after PR on Player Rankings (not on My Roster): one rank per position listed next to the name, in that order (the normalized position ranks on a
   // second line beneath, slot for slot), the rank among every rated player at the position (never the rows shown), identical on both tables, sortable (by the rank at the filtered
   // position, else at the first position listed), unchanged by Min GP, a position filter or sorting.
   {
@@ -2394,7 +3474,7 @@ try {
       const lines = [grab('reg'), ...(cell.querySelector('[data-rk="norm"]') ? [grab('norm')] : [])];
       const sty = (e) => (e ? { fs: getComputedStyle(e).fontSize, fw: getComputedStyle(e).fontWeight, color: getComputedStyle(e).color } : null);
       const pr = row.children[i - 1];
-      return { heads, i, found: true, positions: row.querySelector('.ev-meta').textContent.split(' · ')[0].split(', '), lines, text: cell.textContent.trim(), cls: cell.className, boldStyle: sty(cell.querySelector('[data-rk="norm"]')), smallStyle: sty(cell.querySelector('[data-rk="reg"]')), prReg: sty(pr.querySelector('b')), prNorm: sty(pr.querySelector('.ev-actual')), noExtra: !cell.querySelector('.rk, .rk-line, .r-posrk, mark'), regDom: cell.querySelector('[data-rk="reg"]') ? 1 : undefined, normFirst: cell.querySelector('[data-rk="norm"]') && cell.querySelector('[data-rk="reg"]') ? !!(cell.querySelector('[data-rk="norm"]').compareDocumentPosition(cell.querySelector('[data-rk="reg"]')) & Node.DOCUMENT_POSITION_FOLLOWING) : undefined };
+      return { heads, i, found: true, positions: row.querySelector('.ev-meta').textContent.split(' · ')[1].replace(/ \[\w+\]$/, '').split(', '), lines, text: cell.textContent.trim(), cls: cell.className, boldStyle: sty(cell.querySelector('[data-rk="norm"]')), smallStyle: sty(cell.querySelector('[data-rk="reg"]')), prReg: sty(pr.querySelector('b')), prNorm: sty(pr.querySelector('.ev-actual')), noExtra: !cell.querySelector('.rk, .rk-line, .r-posrk, mark'), regDom: cell.querySelector('[data-rk="reg"]') ? 1 : undefined, normFirst: cell.querySelector('[data-rk="norm"]') && cell.querySelector('[data-rk="reg"]') ? !!(cell.querySelector('[data-rk="norm"]').compareDocumentPosition(cell.querySelector('[data-rk="reg"]')) & Node.DOCUMENT_POSITION_FOLLOWING) : undefined };
     }, [name, root]);
     const wantLines = (x) => [ranksInOrder(regular.get(x.key), x.positions).map(String), ...(x.positions[0] === 'G' ? [] : [ranksInOrder(normalized.get(x.key), x.positions).map(String)])];
     const check = async (where, root) => {
@@ -2415,14 +3495,14 @@ try {
     };
     await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await pg.getByLabel(/Min GP/).first().fill('0');
+    await setMinGp(pg, '0');
     for (const x of sample) { const search = pg.getByLabel('Add a comparison player'); await search.fill(x.name); await pg.locator('.suggest li', { hasText: x.name }).first().click(); await pg.waitForTimeout(150); }
     await pg.waitForFunction(() => !/…/.test(document.querySelector('.rank-table tbody')?.innerText ?? '…'), null, { timeout: 30_000 });
     await check('Player Rankings (Min GP 0)', '.rank-table');
-    await pg.getByLabel(/Min GP/).first().fill('30');
+    await setMinGp(pg, '30');
     await pg.waitForTimeout(300);
     await check('Player Rankings (Min GP 30)', '.rank-table');
-    await pg.getByLabel(/Min GP/).first().fill('0');
+    await setMinGp(pg, '0');
     // Sorting: first click ascending (rank 1 first), again descending; the displayed ranks do not change.
     // Sort keys as the app defines them: All positions = the overall Player Rater order (rank by PR, best first); a position view = the rank at that position (regular, or normalized under Normalized Stats).
     const idByName = new Map(players.filter((p) => p.nhlId !== undefined).map((p) => [p.name, p.nhlId]));
@@ -2432,7 +3512,7 @@ try {
         const heads = [...table.querySelectorAll('thead tr th')].map((t) => t.textContent.trim().replace(/\s*[↓↑]$/, ''));
         const i = heads.indexOf('POS RK');
         return [...table.querySelectorAll('tbody:not(.pinned-rows) tr')].slice(0, 60).map((r) => {
-          const positions = r.querySelector('.ev-meta')?.textContent.split(' · ')[0].split(', ') ?? [];
+          const positions = r.querySelector('.ev-meta')?.textContent.split(' · ')[1].replace(/ \[\w+\]$/, '').split(', ') ?? [];
           const grab = (kind) => [...(r.children[i]?.querySelectorAll(`[data-rk="${kind}"]`) ?? [])].map((x) => x.textContent.trim()).join(' ').split(/,\s*/).filter(Boolean);
           return { name: r.querySelector('.name-link')?.textContent.trim(), positions, reg: grab('reg'), norm: grab('norm') };
         });
@@ -2458,7 +3538,7 @@ try {
     if ((await header.getAttribute('aria-sort')) !== 'descending' || !monotone(rows, 'desc')) fail(`POS RK descending is not in order: ${JSON.stringify(rows.slice(0, 12))}`);
     await check('Player Rankings (sorted by POS RK)', '.rank-table');
     // A position filter sorts by the rank at that position, even when it is not the first one listed.
-    await pg.getByRole('button', { name: 'LW', exact: true }).first().click();
+    await onlyPosition(pg, 'LW');
     await pg.waitForTimeout(500);
     await header.evaluate((e) => { if (e.getAttribute('aria-sort') !== 'ascending') e.click(); });
     await pg.locator('.rank-table tbody:not(.pinned-rows) tr [data-rk]').first().waitFor({ timeout: 15_000 });
@@ -2471,7 +3551,7 @@ try {
     if (rows.some((r) => !r.positions.includes('LW'))) fail(`the LW view lists a player who is not LW-eligible: ${JSON.stringify(rows.filter((r) => !r.positions.includes('LW')).slice(0, 3))}`);
     const dualName = rows.find((r) => r.positions.includes('RW'))?.name; // the best LW view row that is also RW-eligible (Boldy-style)
     if (!dualName) fail(`POS RK: no LW+RW player in the LW view: ${JSON.stringify(rows.slice(0, 8))}`);
-    await pg.getByRole('button', { name: 'RW', exact: true }).first().click();
+    await onlyPosition(pg, 'RW');
     await pg.waitForTimeout(600);
     await pg.locator('.rank-table tbody:not(.pinned-rows) tr [data-rk]').first().waitFor({ timeout: 15_000 });
     rows = await bodyKeys('.rank-table', 'RW', 0);
@@ -2482,43 +3562,40 @@ try {
     await pg.waitForTimeout(500);
     rows = await bodyKeys('.rank-table', 'RW', 1);
     if (!monotone(rows, 'asc')) fail(`the RW view under Normalized Stats Only is not in normalized-rank order: ${JSON.stringify(rows.slice(0, 8))}`);
-    await pickDisplayOn(pg, 'Regular + Normalized Stats');
-    // My Players: the same ranks on the same players, and the column is sortable there too.
-    await pg.goto(`${base}#evaluator`, { waitUntil: 'domcontentloaded' });
+    await pickDisplayOn(pg, 'Normalized + Regular Stats');
+    // Player Rankings on All: the column is sortable (My Players, which showed the same ranks, was removed 2026-12-22).
+    await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
+    await onlyPosition(pg, 'All');
     await pg.waitForFunction(() => !/…/.test(document.querySelector('.eval-table tbody')?.innerText ?? '…'), null, { timeout: 30_000 });
-    await check('My Players', '.eval-table');
     const mh = pg.locator('.eval-table thead th.sortable', { hasText: /^POS RK/ }).first();
     await mh.evaluate((e) => e.click());
     await pg.waitForTimeout(400);
     rows = await bodyKeys('.eval-table', undefined, 0);
-    if ((await mh.getAttribute('aria-sort')) !== 'ascending' || !monotone(rows, 'asc')) fail(`My Players POS RK ascending is not in order: ${JSON.stringify(rows.slice(0, 10))}`);
+    if ((await mh.getAttribute('aria-sort')) !== 'ascending' || !monotone(rows, 'asc')) fail(`Player Rankings POS RK ascending is not in order: ${JSON.stringify(rows.slice(0, 10))}`);
     await mh.evaluate((e) => e.click());
     await pg.waitForTimeout(400);
     rows = await bodyKeys('.eval-table', undefined, 0);
-    if ((await mh.getAttribute('aria-sort')) !== 'descending' || !monotone(rows, 'desc')) fail(`My Players POS RK descending is not in order: ${JSON.stringify(rows.slice(0, 10))}`);
-    await check('My Players (sorted by POS RK)', '.eval-table');
-    // My Roster has no POS RK, and keeps PR7 > PR15 > PR30 > PR > %ROST.
+    if ((await mh.getAttribute('aria-sort')) !== 'descending' || !monotone(rows, 'desc')) fail(`Player Rankings POS RK descending is not in order: ${JSON.stringify(rows.slice(0, 10))}`);
+    await check('Player Rankings (sorted by POS RK)', '.eval-table');
+    // My Team is a plain compact list (Batch B): no table, no POS RK or Player Rater values, one row per player and no horizontal overflow on phones.
     await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
-    await pg.locator('.roster-table tbody tr').first().waitFor({ timeout: 30_000 });
-    const heads = await pg.evaluate(() => [...document.querySelectorAll('.roster-table thead th')].map((t) => t.textContent.trim()));
-    if (heads.includes('POS RK') || heads.slice(heads.indexOf('PR7'), heads.indexOf('PR7') + 5).join('>') !== 'PR7>PR15>PR30>PR>%ROST') fail(`My Roster columns: ${heads}`);
+    await pg.locator('.rrow').first().waitFor({ timeout: 30_000 });
+    if ((await pg.locator('.roster-list table, .r-rater, .r-pr').count()) || /POS RK|PR7|%ROST|Games next week/.test(await pg.locator('.roster-list').innerText())) fail('My Team still shows analytics columns');
     for (const w of [402, 390, 360]) {
       const mctx = await browser.newContext({ viewport: { width: w, height: 800 }, hasTouch: true, isMobile: true });
       await mctx.addInitScript(([k, v]) => { if (localStorage.getItem(k) === null) localStorage.setItem(k, JSON.stringify(v)); }, [siteKey, saved]);
       const mp = await mctx.newPage();
       await mp.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
-      await mp.locator('.r-rater').first().waitFor({ timeout: 30_000 });
-      await mp.waitForFunction(() => ![...document.querySelectorAll('.r-rater')].some((e) => /…/.test(e.textContent)), null, { timeout: 30_000 });
-      const lines = await mp.evaluate(() => [...document.querySelectorAll('.r-rater')].filter((e) => /PR -?\d/.test(e.textContent)).map((e) => ({ text: e.textContent.replace(/\s+/g, ' '), h: e.getBoundingClientRect().height, line: parseFloat(getComputedStyle(e).lineHeight) || 15, spans: e.children.length })));
-      if (!lines.length) fail(`My Roster phone line: no rated player at ${w}px`);
-      if (lines.some((l) => /POS|RK/.test(l.text) || l.spans !== 5)) fail(`My Roster phone line still has POS RK or the wrong items at ${w}px: ${JSON.stringify(lines[0])}`);
-      if (lines.some((l) => !/ROST \d+\.\d%$/.test(l.text) || /rost/.test(l.text))) fail(`My Roster phone line: the roster percentage is not "ROST 90.0%" at ${w}px: ${JSON.stringify(lines[0])}`);
-      if (lines.some((l) => l.h > l.line * 1.6)) fail(`My Roster phone line wraps at ${w}px: ${JSON.stringify(lines.find((l) => l.h > l.line * 1.6))}`);
+      await mp.locator('.rrow').first().waitFor({ timeout: 30_000 });
+      const over = await mp.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+      if (over > 0) fail(`My Team overflows by ${over}px at ${w}px`);
+      const tall = await mp.evaluate(() => [...document.querySelectorAll('.rrow:not(.missing)')].filter((r) => r.getBoundingClientRect().height > 80).length);
+      if (tall) fail(`${tall} My Team rows are taller than one compact row at ${w}px`);
       await mctx.close();
     }
     await ctx.close();
-    console.log(`pos rk OK: PR7 > PR15 > PR30 > PR > POS RK > %ROST on Player Rankings and My Players, not on My Roster (its phone line is back to PR7 PR15 PR30 PR %ROST on one line at 402, 390 and 360px); ${sample.map((x) => `${x.name} (${x.positions.join(', ')}) ${wantLines(x)[0].join(', ')}${wantLines(x)[1] ? ' / ' + wantLines(x)[1].join(', ') : ''}`).join('; ')} identical on both tables and after sorting or filtering; POS RK sorts ascending then descending, by the LW rank in the LW view`);
+    console.log(`pos rk OK: PR7 > PR15 > PR30 > PR > POS RK > %ROST on Player Rankings, none of them on My Team (a compact list with no overflow at 402, 390 and 360px); ${sample.map((x) => `${x.name} (${x.positions.join(', ')}) ${wantLines(x)[0].join(', ')}${wantLines(x)[1] ? ' / ' + wantLines(x)[1].join(', ') : ''}`).join('; ')} identical on both tables and after sorting or filtering; POS RK sorts ascending then descending, by the LW rank in the LW view`);
   }
 
   // Matthew Tkachuk regression and three-position POS RK layout (2026-12-02). The ESPN eligibility in the directory (not the NHL stat-line code, which says L for him) must be what the
@@ -2532,7 +3609,7 @@ try {
     const want = tk.positions.join(', ');
     const three = players.find((p) => p.nhlId !== undefined && p.positions.length === 3 && rater.skaters[`nhl-${p.nhlId}`]);
     if (!three) fail('three-position POS RK: no rated three-position player in the published data');
-    const expandAll = async (pg) => { for (let i = 0; i < 40; i++) { const more = pg.getByRole('button', { name: /^Show \d+ more$/ }); if (!(await more.count())) break; await more.first().click(); await pg.waitForTimeout(80); } };
+    const expandAll = async (pg) => { for (let i = 0; i < 40; i++) { const more = pg.getByRole('button', { name: /^Show \d+ More$/ }); if (!(await more.count())) break; await more.first().click(); await pg.waitForTimeout(80); } };
     const readNames = async (pg) => { await expandAll(pg); return readNamesNow(pg); };
     const readNamesNow = (pg) => pg.evaluate(() => { const t = [...document.querySelectorAll('.rank-table')].find((x) => x.querySelector('tbody:not(.pinned-rows)')); return [...t.querySelectorAll('tbody:not(.pinned-rows) tr')].map((r) => r.querySelector('.name-link')?.textContent.trim()); });
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -2540,17 +3617,17 @@ try {
     const pg = await ctx.newPage();
     await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await pg.getByLabel(/Min GP/).first().fill('0');
+    await setMinGp(pg, '0');
     await pg.waitForTimeout(400);
     // Position filters: in every filter he is eligible for, in none he is not (Min GP 0, so nobody is hidden by games played).
     for (const [btn, pos] of [['C', 'C'], ['LW', 'LW'], ['RW', 'RW'], ['D', 'D']]) {
-      await pg.getByRole('button', { name: btn, exact: true }).first().click();
+      await onlyPosition(pg, btn);
       await pg.waitForTimeout(500);
       const names = await readNames(pg);
       const present = names.includes('Matthew Tkachuk');
       if (present !== tk.positions.includes(pos)) fail(`Tkachuk regression: ${present ? 'is' : 'is not'} in the ${btn} view but his eligibility is ${want}`);
     }
-    await pg.locator('[aria-label="Position"] button', { hasText: /^All$/ }).first().click();
+    await onlyPosition(pg, 'All');
     // The real search-to-pin flow: the suggestion's positions equal the pinned row's, and both equal the directory's.
     const search = pg.getByLabel('Add a comparison player');
     await search.fill('Matthew Tkachuk');
@@ -2561,7 +3638,7 @@ try {
     await li.click({ force: true });
     const row = pg.locator('.rank-table tbody.pinned-rows tr', { hasText: 'Matthew Tkachuk' }).first();
     await row.waitFor({ timeout: 15_000 });
-    const pinned = (await row.locator('.ev-meta').innerText()).split(' · ')[0].trim();
+    const pinned = (await row.locator('.ev-meta').innerText()).split(' · ')[1].replace(/ \[\w+\]$/, '').trim();
     if (pinned !== want || pinned !== suggested) fail(`Tkachuk regression: suggestion ${suggested} vs pinned row ${pinned} vs eligibility ${want}`);
     await ctx.close();
     // Three-position player: the POS RK cell has two lines per rank row (a, b, / c), is no wider than a one-position row's, and stays aligned with its neighbours, desktop and phones.
@@ -2572,7 +3649,7 @@ try {
       const p2 = await c2.newPage();
       await p2.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
       await p2.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await p2.getByLabel(/Min GP/).first().fill('0');
+      await setMinGp(p2, '0');
       const s2 = p2.getByLabel('Add a comparison player');
       await s2.fill(three.name);
       const l2 = p2.locator('.suggest li', { hasText: three.name }).first();
@@ -2586,7 +3663,7 @@ try {
         const i = heads.findIndex((h) => h.textContent.trim().startsWith('POS RK'));
         const rows = [...t.querySelectorAll('tbody tr')];
         const r3 = rows.find((r) => r.querySelector('.name-link')?.textContent.trim() === nm);
-        const r1 = rows.find((r) => r.querySelector('.ev-meta')?.textContent.split(' · ')[0].split(', ').length === 1 && !r.closest('.pinned-rows') && /\d/.test(r.children[i]?.textContent ?? ''));
+        const r1 = rows.find((r) => r.querySelector('.ev-meta')?.textContent.split(' · ')[1].replace(/ \[\w+\]$/, '').split(', ').length === 1 && !r.closest('.pinned-rows') && /\d/.test(r.children[i]?.textContent ?? ''));
         const box = (e) => { const b = e.getBoundingClientRect(); return { top: Math.round(b.top), w: Math.round(b.width * 10) / 10, h: Math.round(b.height * 10) / 10 }; };
         const lines = (r, k) => [...r.children[i].querySelectorAll(`[data-rk="${k}"]`)].map((e) => e.textContent.trim());
         const prev = r3.children[i - 1];
@@ -2611,14 +3688,14 @@ try {
     const pg = await ctx.newPage();
     await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await pg.getByLabel(/Min GP/).first().fill('0');
+    await setMinGp(pg, '0');
     await pg.waitForFunction(() => !/…/.test(document.querySelector('.rank-table tbody')?.innerText ?? '…'), null, { timeout: 30_000 });
-    const rowsOf = () => pg.evaluate(() => { const t = [...document.querySelectorAll('.rank-table')].find((x) => x.querySelector('tbody:not(.pinned-rows)')); const i = [...t.querySelectorAll('thead th')].findIndex((h) => h.textContent.trim().startsWith('POS RK')); return [...t.querySelectorAll('tbody:not(.pinned-rows) tr')].slice(0, 80).map((r) => { const g = (k) => [...r.children[i].querySelectorAll(`[data-rk="${k}"]`)].map((x) => x.textContent.trim()).join(' ').split(/,\s*/).filter(Boolean); return { name: r.querySelector('.name-link')?.textContent.trim(), labels: r.querySelector('.ev-meta').textContent.split(' · ')[0].split(', '), reg: g('reg'), norm: g('norm') }; }); });
+    const rowsOf = () => pg.evaluate(() => { const t = [...document.querySelectorAll('.rank-table')].find((x) => x.querySelector('tbody:not(.pinned-rows)')); const i = [...t.querySelectorAll('thead th')].findIndex((h) => h.textContent.trim().startsWith('POS RK')); return [...t.querySelectorAll('tbody:not(.pinned-rows) tr')].slice(0, 80).map((r) => { const g = (k) => [...r.children[i].querySelectorAll(`[data-rk="${k}"]`)].map((x) => x.textContent.trim()).join(' ').split(/,\s*/).filter(Boolean); return { name: r.querySelector('.name-link')?.textContent.trim(), labels: r.querySelector('.ev-meta').textContent.split(' · ')[1].replace(/ \[\w+\]$/, '').split(', '), reg: g('reg'), norm: g('norm') }; }); });
     const all = await rowsOf();
     const multiAll = all.filter((r) => r.labels.length > 1 && !r.labels.includes('G'));
     if (!multiAll.length || multiAll.some((r) => r.reg.length !== r.labels.length)) fail(`All view: multi-position players do not show one rank per position: ${JSON.stringify(multiAll.slice(0, 3))}`);
     for (const [btn, pos] of [['LW', 'LW'], ['RW', 'RW'], ['C', 'C'], ['D', 'D']]) {
-      await pg.getByRole('button', { name: btn, exact: true }).first().click();
+      await onlyPosition(pg, btn);
       await pg.waitForTimeout(600);
       const rows = await rowsOf();
       if (rows.length < 20) fail(`${btn} view has too few rows`);
@@ -2649,7 +3726,7 @@ try {
     const pr0 = await ctx0.newPage();
     await pr0.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pr0.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await pr0.getByLabel(/Min GP/).first().fill('0');
+    await setMinGp(pr0, '0');
     await pr0.getByLabel('Add a comparison player').fill('Matthew Tkachuk');
     await pr0.locator('.suggest li', { hasText: 'Matthew Tkachuk' }).first().click({ force: true });
     const prRow0 = pr0.locator('.rank-table tbody.pinned-rows tr', { hasText: 'Matthew Tkachuk' }).first();
@@ -2660,9 +3737,15 @@ try {
     await pg.goto(`${base}#league-settings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.settings-page').waitFor({ timeout: 30_000 });
     // Placement, closed by default, heading sizes.
-    const heads = await pg.evaluate(() => [...document.querySelectorAll('.settings-page h3')].map((h) => { const c = getComputedStyle(h); return { text: h.textContent.replace(/\s+/g, ' ').trim().replace(/ [▸▾]$/, ''), size: c.fontSize, weight: c.fontWeight, color: c.color }; }));
+    const heads = await pg.evaluate(() => [...document.querySelectorAll('.settings-page h3:not(.settings-group)')].map((h) => { const c = getComputedStyle(h); return { text: h.textContent.replace(/\s+/g, ' ').trim().replace(/ [▸▾]$/, ''), size: c.fontSize, weight: c.fontWeight, color: c.color }; }));
     const names = heads.map((h) => h.text.replace(/\s*\(.*$/, ''));
-    const order = ['Daily Lineup Slots', 'Adjust Player Position Eligibility', 'Scoring Categories', 'Fantasy Playoff Rounds'];
+    // 2026-12-14: no page title above the form (the navigation names the page); Required (Roster Settings, Daily Lineup Slots, Scoring Categories) then Optional (eligibility, playoff rounds); the two group headings are checked separately.
+    const order = ['Roster Settings', 'Daily Lineup Slots', 'Scoring Categories', 'Adjust Player Position Eligibility', 'Reset Custom Player Health Statuses', 'Fantasy Playoff Rounds'];
+    if (await pg.getByRole('button', { name: 'Reset All Custom Health Statuses' }).count()) fail('Reset Custom Player Health Statuses is not closed by default');
+    // Reset preview: with no custom statuses the section lists nobody (the list appears only when there is something to reset).
+    await pg.getByRole('button', { name: /Reset Custom Player Health Statuses/ }).click();
+    if (await pg.locator('.hs-row').count()) fail('the reset preview lists players although none has a custom health status');
+    await pg.getByRole('button', { name: /Reset Custom Player Health Statuses/ }).click();
     if (order.some((n, i) => names[i] !== n)) fail(`League Settings sections are ${JSON.stringify(names)}, expected ${JSON.stringify(order)}`);
     if (new Set(heads.map((h) => `${h.size}|${h.weight}|${h.color}`)).size !== 1 || parseFloat(heads[0].size) < 16) fail(`League Settings headings differ or are small: ${JSON.stringify(heads)}`);
     const inputSize = await pg.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.settings-page input')).fontSize));
@@ -2703,18 +3786,18 @@ try {
     await pg.reload({ waitUntil: 'domcontentloaded' });
     await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
     await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
-    await pg.getByLabel(/Min GP/).first().fill('0');
+    await setMinGp(pg, '0');
     await pg.waitForFunction(() => !/…/.test(document.querySelector('.rank-table tbody')?.innerText ?? '…'), null, { timeout: 30_000 });
-    const expandAll2 = async (pg) => { for (let i = 0; i < 40; i++) { const more = pg.getByRole('button', { name: /^Show \d+ more$/ }); if (!(await more.count())) break; await more.first().click(); await pg.waitForTimeout(80); } };
+    const expandAll2 = async (pg) => { for (let i = 0; i < 40; i++) { const more = pg.getByRole('button', { name: /^Show \d+ More$/ }); if (!(await more.count())) break; await more.first().click(); await pg.waitForTimeout(80); } };
     const namesIn = async () => { await expandAll2(pg); return namesNow(); };
-    const namesNow = () => pg.evaluate(() => { const t = [...document.querySelectorAll('.rank-table')].find((x) => x.querySelector('tbody:not(.pinned-rows)')); return [...t.querySelectorAll('tbody:not(.pinned-rows) tr')].map((r) => [r.querySelector('.name-link')?.textContent.trim(), r.querySelector('.ev-meta').textContent.split(' · ')[0]]); });
+    const namesNow = () => pg.evaluate(() => { const t = [...document.querySelectorAll('.rank-table')].find((x) => x.querySelector('tbody:not(.pinned-rows)')); return [...t.querySelectorAll('tbody:not(.pinned-rows) tr')].map((r) => [r.querySelector('.name-link')?.textContent.trim(), r.querySelector('.ev-meta').textContent.split(' · ')[1].replace(/ \[\w+\]$/, '')]); });
     for (const b of ['LW', 'RW']) {
       await pg.getByRole('button', { name: b, exact: true }).first().click();
       await pg.waitForTimeout(600);
       const row = (await namesIn()).find((r) => r[0] === 'Matthew Tkachuk');
       if (!row || row[1] !== 'LW, RW') fail(`Tkachuk in the ${b} view after the override: ${JSON.stringify(row)}`);
     }
-    await pg.locator('[aria-label="Position"] button', { hasText: /^All$/ }).first().click();
+    await onlyPosition(pg, 'All');
     const search = pg.getByLabel('Add a comparison player');
     await search.fill('Matthew Tkachuk');
     const li = pg.locator('.suggest li', { hasText: 'Matthew Tkachuk' }).first();
@@ -2723,7 +3806,7 @@ try {
     await li.click({ force: true });
     const prow = pg.locator('.rank-table tbody.pinned-rows tr', { hasText: 'Matthew Tkachuk' }).first();
     await prow.waitFor({ timeout: 15_000 });
-    if ((await prow.locator('.ev-meta').innerText()).split(' · ')[0].trim() !== 'LW, RW') fail('the pinned row does not show the custom eligibility');
+    if ((await prow.locator('.ev-meta').innerText()).split(' · ')[1].replace(/ \[\w+\]$/, '').trim() !== 'LW, RW') fail('the pinned row does not show the custom eligibility');
     const rk = await prow.evaluate((r) => { const t = r.closest('table'); const i = [...t.querySelectorAll('thead th')].findIndex((h) => h.textContent.trim().startsWith('POS RK')); const pr = r.children[i - 1].querySelector('b')?.textContent; return { regs: [...r.children[i].querySelectorAll('[data-rk="reg"]')].map((x) => x.textContent.trim()).join(' '), pr }; });
     if (rk.regs.split(/,\s*/).filter(Boolean).length !== 2) fail(`Tkachuk's POS RK shows ${rk.regs}, expected one rank per custom position`);
     // The overall PR value does not change with eligibility.
@@ -2770,7 +3853,7 @@ try {
     console.log(`eligibility OK: League Settings has Adjust Player Position Eligibility after Daily Lineup Slots and before Scoring Categories (closed by default, headings ${heads[0].size} bold vs ${inputSize}px inputs); a non-roster player's eligibility can be added, removed, reset and saved, goalies are locked to G, the override persists across reload and a data refresh (stale ids ignored), reaches the LW and RW views, Compare Players, pinned rows and POS RK (${rk.regs}; PR ${prWith} unchanged), and works at 390 and 360px`);
   }
 
-  // Sorting with pinned players (2026-12-02), My Players and Player Rankings: pinned rows stay above every unpinned row, keep their pin order until a column is clicked, and then
+  // Sorting with pinned players (2026-12-02), Player Rankings: pinned rows stay above every unpinned row, keep their pin order until a column is clicked, and then
   // sort among themselves by that column and direction (goalies included) while the unpinned rows sort the same way below them; never mixed.
   {
     const saved = JSON.parse(await page.evaluate((k) => localStorage.getItem(k), siteKey));
@@ -2784,16 +3867,16 @@ try {
     // The default sort is the REGULAR value (2026-12-02), the small second line of a paired cell: read the last number in the cell (the only one in a single-value cell).
     const num = (t) => { const m = t.replace('−', '-').match(/-?\d+(\.\d+)?/g); return m ? Number(m[m.length - 1]) : null; };
     const ordered = (vals, dir) => { const nn = vals.filter((v) => v !== null); const tail = vals.slice(nn.length); return vals.slice(0, nn.length).every((v) => v !== null) && tail.every((v) => v === null) && nn.every((v, i) => i === 0 || (dir === 'desc' ? nn[i - 1] >= v : nn[i - 1] <= v)); };
-    for (const [page_, route, tab] of [['Player Rankings', 'player-rankings', 'Player Rankings'], ['My Players', 'evaluator', 'My Players']]) {
+    for (const [page_, route, tab] of [['Player Rankings', 'player-rankings', 'Player Rankings']]) {
       await g.goto(`${base}#${route}`, { waitUntil: 'domcontentloaded' });
       await g.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await g.getByLabel(/Min GP/).first().fill('0');
+      await setMinGp(g, '0');
       if (page_ === 'Player Rankings') {
-        await g.getByRole('button', { name: 'G', exact: true }).click();
+        await onlyPosition(g, 'G');
         await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
       }
       // Four pins in a known order: skater, goalie, skater, goalie (goalies with the most games, so they have Player Rater values).
-      if (page_ === 'Player Rankings') await g.locator('[aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
+      if (page_ === 'Player Rankings') await onlyPosition(g, 'All');
       const search = g.getByLabel('Add a comparison player');
       const pick = async (name) => { await search.fill(name); await g.locator('.suggest li', { hasText: name }).first().click(); await g.waitForTimeout(150); };
       const pinOrder = ['Connor McDavid', topGoalies[1], 'Leon Draisaitl', topGoalies[5]];
@@ -2834,11 +3917,11 @@ try {
       if (seen.size < 2) fail(`${page_}: sorting did not reorder the pinned rows`);
       if ([...seen].every((o) => o === pinOrder.join('|'))) fail(`${page_}: the pinned rows stayed in pin order under a PR sort`);
     }
-    // The G view of Player Rankings (and the goalie-only view of My Players): pinned goalies sort among themselves, unpinned below.
-    for (const [route] of [['player-rankings'], ['evaluator']]) {
+    // The G view of Player Rankings: pinned goalies sort among themselves, unpinned below.
+    for (const [route] of [['player-rankings']]) {
       await g.goto(`${base}#${route}`, { waitUntil: 'domcontentloaded' });
       await g.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
-      await g.getByRole('button', { name: 'G', exact: true }).click();
+      await onlyPosition(g, 'G');
       await g.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
       const pinnedG = (await g.locator('.rank-table tbody.pinned-rows tr th .ev-name span').allInnerTexts()).map((x) => x.trim());
       const pr = g.locator('.rank-table thead th.sortable', { hasText: /^PR\s*[↓↑]?$/ }).first();
@@ -2853,7 +3936,7 @@ try {
       }
     }
     await ctx.close();
-    console.log('pinned sorting OK: pinned rows stay above the unpinned ones, keep pin order until a column is clicked, then sort among themselves (PR, G, A; descending and ascending; goalies included) while the unpinned rows sort below them, on My Players and Player Rankings (All and G views)');
+    console.log('pinned sorting OK: pinned rows stay above the unpinned ones, keep pin order until a column is clicked, then sort among themselves (PR, G, A; descending and ascending; goalies included) while the unpinned rows sort below them, on Player Rankings (All and G views)');
   }
 
   // Horizontal swipes (2026-12-01): on a phone, a sideways swipe scrolls a table wherever it starts (sort headers, pinned rows, the pinned first column, names, buttons) and
@@ -2911,11 +3994,9 @@ try {
     };
     const go = async (hash, ready) => { await mp.goto(`${base}${hash}`, { waitUntil: 'domcontentloaded' }); await mp.reload({ waitUntil: 'domcontentloaded' }); await mp.locator(ready).first().waitFor({ timeout: 30_000 }); await mp.waitForTimeout(1200); };
     let total = 0;
-    await go('#evaluator', '.eval-table tbody tr');
-    total += await swipeAll('My Players', '.sh-scroll.table-wrap');
     await go('#player-rankings', '.rank-table tbody tr');
     total += await swipeAll('Player Rankings (All)', '.sh-scroll.table-wrap');
-    await mp.getByRole('button', { name: 'D', exact: true }).click();
+    await onlyPosition(mp, 'D');
     await mp.locator('.rank-table tbody tr').first().waitFor();
     total += await swipeAll('Player Rankings (D)', '.sh-scroll.table-wrap');
     await go('#grid', '.sgrid tbody tr');
@@ -2935,7 +4016,7 @@ try {
     await mp.locator('table.team-table:not(.sh-strip) tbody tr').nth(2).locator('.team-abbr').click();
     if ((await mp.locator('.expand-row').count()) !== 1) fail('tapping a Team Schedules row no longer expands it');
     await mctx.close();
-    console.log(`swipes OK: ${total} swipes starting over headers, pinned rows, pinned columns, names, buttons and plain cells scrolled My Players, Player Rankings (All and D), Grid, Lineup and Team Schedules on a 390px phone with no accidental tap; Team Schedules keeps # and Team pinned (left ${a.rk}/${a.team}px before and after scrolling 400px) and a tap still expands a row`);
+    console.log(`swipes OK: ${total} swipes starting over headers, pinned rows, pinned columns, names, buttons and plain cells scrolled Player Rankings (All and D), Grid, Lineup and Team Schedules on a 390px phone with no accidental tap; Team Schedules keeps # and Team pinned (left ${a.rk}/${a.team}px before and after scrolling 400px) and a tap still expands a row`);
   }
 
   // Screenshot import (2026-12-03): the owner's three real ESPN roster screenshots (src/domain/fixtures/espn-screenshots) go through Upload Image, OCR included. One pass of Tesseract's
@@ -2953,8 +4034,8 @@ try {
       const add = pg.locator('.shot-actions .btn.primary');
       await pg.waitForFunction(() => { const b = document.querySelector('.shot-actions .btn.primary'); return b && !b.disabled && b.textContent.trim() === 'Add Players'; }, null, { timeout: 240_000 });
       await add.click();
-      await pg.locator('.roster-table tbody tr').first().waitFor({ timeout: 30_000 });
-      const rows = await pg.locator('.roster-table tbody tr').allInnerTexts();
+      await pg.locator('.rrow').first().waitFor({ timeout: 30_000 });
+      const rows = await pg.locator('.rrow').allInnerTexts();
       const has = (n) => rows.some((r) => r.includes(n));
       if (!has('McAvoy')) fail(`${w}px: the three ESPN screenshots did not add Charlie McAvoy (${rows.length} players added)`);
       if (rows.length < 22) fail(`${w}px: the three ESPN screenshots added only ${rows.length} of the 24 visible players`);
@@ -2971,11 +4052,15 @@ try {
       const pg = await ctx.newPage();
       const sizes = (sel) => pg.evaluate((s) => [...new Set([...document.querySelectorAll(s)].map((b) => `${Math.round(b.getBoundingClientRect().width)}x${Math.round(b.getBoundingClientRect().height)}`))], sel);
       await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
-      await pg.locator('.roster-table .pos-toggles button').first().waitFor({ timeout: 30_000 });
-      const r = await sizes('.roster-table .pos-toggles button');
-      // A phone keeps its own sizes (min 32px wide, so LW / RW come out a little wider with the font, 34px tall).
+      // My Team (Batch B): the positions are one compact control per player that opens the five multi-select toggles; the popover stays inside the viewport.
+      await pg.locator('.rrow .pos-menu-btn').first().waitFor({ timeout: 30_000 });
+      await pg.locator('.rrow .pos-menu-btn').first().click();
+      const pop = pg.locator('.pos-pop');
+      if ((await pop.locator('.pos-toggles button').allInnerTexts()).join() !== 'C,LW,RW,D,G') fail(`${w}px the position popover does not offer C, LW, RW, D, G`);
+      const box = await pop.boundingBox();
+      if (!box || box.x < 0 || box.x + box.width > w) fail(`${w}px the position popover leaves the viewport: ${JSON.stringify(box)}`);
+      await pg.keyboard.press('Escape');
       const okSize = (list, w2) => (w2 === 'phone' ? list.every((x) => Number(x.split('x')[0]) >= 32 && x.split('x')[1] === '34') : list.join() === w2);
-      if (!okSize(r, want.roster)) fail(`${w}px My Roster position buttons are ${r.join()}, expected ${want.roster}`);
       const over = await pg.evaluate(() => document.documentElement.scrollWidth - innerWidth);
       if (over > 0) fail(`${w}px My Roster overflows by ${over}px with the position buttons`);
       await pg.goto(`${base}#league-settings`, { waitUntil: 'domcontentloaded' });
@@ -2984,7 +4069,7 @@ try {
       if (!okSize(sl, want.slots)) fail(`${w}px Daily Lineup Slots position buttons are ${sl.join()}, expected ${want.slots}`);
       await ctx.close();
     }
-    console.log('position buttons OK: 24x26 (My Roster) and 32x26 (Daily Lineup Slots) on desktop, unchanged (at least 32 wide, 34 tall) on a 390px phone, no overflow');
+    console.log('position controls OK: My Team opens the five multi-select toggles from one compact control per player (inside the viewport), Daily Lineup Slots keep 32x26 on desktop and at least 32 wide, 34 tall on a 390px phone, no overflow');
   }
   // Clear Roster (2026-12-03): an in-app confirmation instead of the native confirm() (some desktop browsers suppress it, leaving the button dead). Desktop and phones: no native
   // dialog opens, Cancel / Escape / the backdrop leave the roster untouched (focus returns to the button), Remove all clears it, shows the toast and the clear survives a reload.
@@ -2997,8 +4082,9 @@ try {
       let native = 0;
       pg.on('dialog', (d) => { native++; d.dismiss(); });
       await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
-      await pg.locator('.roster-table tbody tr').first().waitFor({ timeout: 30_000 });
-      const stored = () => pg.evaluate((k) => JSON.parse(localStorage.getItem(k)).roster.length, siteKey);
+      await pg.locator('.rrow').first().waitFor({ timeout: 30_000 });
+      // The players on the roster: the stored book minus anyone whose latest roster event drops them (a save with events keeps the book and its history).
+      const stored = () => pg.evaluate((k) => { const j = JSON.parse(localStorage.getItem(k)); const ev = j.rosterEvents ?? []; return j.roster.filter((e) => ev.filter((v) => v.playerId === e.playerId).at(-1)?.status !== 'out').length; }, siteKey);
       const n = await stored();
       const clearBtn = pg.locator('.roster-head').getByRole('button', { name: 'Clear Roster' });
       const dlg = pg.getByRole('alertdialog');
@@ -3010,11 +4096,11 @@ try {
         return { text: document.querySelector('[role=alertdialog]').innerText, focus: document.activeElement?.textContent?.trim(), left: d.left, right: d.right, bottom: d.bottom, bs, over: document.documentElement.scrollWidth - innerWidth, vw: innerWidth, vh: innerHeight };
       });
       if (!info.text.includes(`Remove all ${n} players from your roster? This can’t be undone. Your league settings are kept.`)) fail(`${w}px Clear Roster dialog wording is wrong: ${info.text}`);
-      if (info.bs.map((b) => b.t).join('|') !== 'Cancel|Remove all' || info.bs.some((b) => b.h < 38)) fail(`${w}px Clear Roster dialog buttons are wrong: ${JSON.stringify(info.bs)}`);
+      if (info.bs.map((b) => b.t).join('|') !== 'Cancel|Remove All' || info.bs.some((b) => b.h < 38)) fail(`${w}px Clear Roster dialog buttons are wrong: ${JSON.stringify(info.bs)}`);
       if (info.focus !== 'Cancel') fail(`${w}px Clear Roster dialog does not start on Cancel (focus: ${info.focus})`);
       if (info.left < 0 || info.right > info.vw || info.bottom > info.vh || info.over > 0) fail(`${w}px Clear Roster dialog does not fit the viewport: ${JSON.stringify(info)}`);
       await pg.keyboard.press('Tab');
-      if ((await pg.evaluate(() => document.activeElement.textContent.trim())) !== 'Remove all') fail(`${w}px Tab does not move to Remove all`);
+      if ((await pg.evaluate(() => document.activeElement.textContent.trim())) !== 'Remove All') fail(`${w}px Tab does not move to Remove All`);
       await pg.keyboard.press('Tab');
       if ((await pg.evaluate(() => document.activeElement.textContent.trim())) !== 'Cancel') fail(`${w}px Tab leaves the Clear Roster dialog`);
       await pg.keyboard.press('Escape');
@@ -3028,15 +4114,21 @@ try {
       await open();
       await pg.mouse.click(3, h - 3);
       await dlg.waitFor({ state: 'detached', timeout: 5_000 });
-      if ((await stored()) !== n || (await pg.locator('.roster-table tbody tr').count()) === 0) fail(`${w}px a backdrop click changed the roster`);
+      if ((await stored()) !== n || (await pg.locator('.rrow').count()) === 0) fail(`${w}px a backdrop click changed the roster`);
       await open();
-      await dlg.getByRole('button', { name: 'Remove all' }).click();
+      await dlg.getByRole('button', { name: 'Remove All' }).click();
       await dlg.waitFor({ state: 'detached', timeout: 5_000 });
-      await pg.getByText('Roster cleared').first().waitFor({ timeout: 5_000 });
-      await pg.waitForFunction(([k]) => JSON.parse(localStorage.getItem(k)).roster.length === 0, [siteKey]);
-      if ((await pg.locator('.roster-table tbody tr').count()) !== 0 || (await clearBtn.count()) !== 0) fail(`${w}px Remove all left roster rows or the Clear Roster button`);
+      if (await pg.getByText('Roster cleared').count()) fail(`${w}px a "Roster cleared" toast is shown (the empty roster is the confirmation)`); // routine success toast removed 2026-12-23
+      // Once a roster has dated events (search additions are transactions) Clear Roster keeps the book and history and drops everyone by a dated event; without events it empties the roster.
+      await pg.waitForFunction(([k]) => {
+        const j = JSON.parse(localStorage.getItem(k));
+        const events = j.rosterEvents ?? [];
+        return j.roster.length === 0 || (events.length > 0 && j.roster.every((e) => events.filter((v) => v.playerId === e.playerId).at(-1)?.status === 'out'));
+      }, [siteKey]);
+      if ((await pg.locator('.rrow').count()) !== 0 || (await clearBtn.count()) !== 0) fail(`${w}px Remove all left roster rows or the Clear Roster button`);
       await pg.reload({ waitUntil: 'domcontentloaded' });
-      await pg.locator('.roster-head').waitFor({ timeout: 30_000 });
+      // 'attached': on phones an empty roster's header has no control to show and folds to zero height (visual audit 2026-12-18), so it is never "visible".
+      await pg.locator('.roster-head').waitFor({ state: 'attached', timeout: 30_000 });
       if ((await stored()) !== 0) fail(`${w}px the cleared roster came back after a reload`);
       if (native !== 0) fail(`${w}px Clear Roster opened a native browser dialog (${native})`);
       await ctx.close();
@@ -3051,11 +4143,12 @@ try {
       const ctx = await browser.newContext({ viewport: { width: w, height: h }, hasTouch: touch, isMobile: touch });
       const pg = await ctx.newPage();
       await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
+      await pg.getByRole('tab', { name: 'Paste Roster' }).click();
       await pg.getByLabel('Paste player names').waitFor({ timeout: 30_000 });
       await pg.getByLabel('Paste player names').fill(fixture);
       await pg.getByRole('button', { name: 'Add Players', exact: true }).first().click();
-      await pg.locator('.roster-table tbody tr').first().waitFor({ timeout: 30_000 });
-      const rows = await pg.locator('.roster-table tbody tr').allInnerTexts();
+      await pg.locator('.rrow').first().waitFor({ timeout: 30_000 });
+      const rows = await pg.locator('.rrow').allInnerTexts();
       const has = (n) => rows.some((r) => r.includes(n));
       if (has('McDavid')) fail(`${w}px: the ESPN page paste added Connor McDavid (another manager's team name)`);
       if (!has('McAvoy') || !has('Bedard')) fail(`${w}px: the ESPN page paste lost Charlie McAvoy or Connor Bedard (${rows.length} rows)`);
@@ -3074,7 +4167,7 @@ try {
       const pg = await ctx.newPage();
       await pg.goto(`${base}#roster`, { waitUntil: 'domcontentloaded' });
       await pg.locator('.roster-head').waitFor({ timeout: 30_000 });
-      await pg.locator('.roster-table tbody tr').first().waitFor({ timeout: 30_000 });
+      await pg.locator('.rrow').first().waitFor({ timeout: 30_000 });
       const head = await pg.evaluate(() => {
         const bs = [...document.querySelectorAll('.roster-head button')].map((b) => ({ t: b.textContent.trim(), mid: Math.round(b.getBoundingClientRect().top + b.getBoundingClientRect().height / 2), right: b.getBoundingClientRect().right }));
         const card = document.querySelector('.roster-head').closest('.panel').getBoundingClientRect();
@@ -3117,40 +4210,39 @@ try {
   }
 
   // League Settings is the source of truth for the categories shown (2026-12-01): selecting D points (and the goalie stats that had no column)
-  // adds DEF and GS / L / OTL / GA columns to Player Rankings and My Players; unselecting removes them, and nothing unselected is shown.
+  // adds DEF and GS / L / OTL / GA columns to Player Rankings; unselecting removes them, and nothing unselected is shown.
   {
     const setCats = async (labels, on) => {
       await page.getByRole('button', { name: 'Settings', exact: true }).click();
-      await page.getByRole('tab', { name: /^League Settings/ }).click();
       for (const l of labels) await page.getByRole('checkbox', { name: new RegExp(`^${l}`) }).setChecked(on);
       await page.getByRole('button', { name: 'Save' }).click();
     };
     const rankHeads = async (tab) => {
       await page.getByRole('button', { name: 'Stats Normalizer', exact: true }).click();
-      await page.getByRole('tab', { name: tab }).click();
+      await page.getByRole('button', { name: 'Stats Normalizer', exact: true }).click();
+      // The position choice survives a reload (2026-12-22): the category columns are checked on All.
+      await (await openFilters(page)).locator('.filters-body [aria-label="Position"]').getByRole('button', { name: 'All', exact: true }).click();
       await page.locator('.eval-table tbody tr').first().waitFor({ timeout: 30_000 });
       return (await page.locator('.eval-table .sh-under th').allTextContents()).map((t) => t.replace(/[↓↑\s]/g, ''));
     };
-    for (const tab of ['Player Rankings', 'My Players']) {
+    for (const tab of ['Player Rankings']) {
       const h0 = await rankHeads(tab);
       if (['DEF', 'PPG', 'GWG', 'GS', 'L', 'OTL', 'GA', 'FOL'].some((x) => h0.includes(x))) fail(`${tab}: an unselected category is shown: ${h0.join(',')}`);
     }
-    await setCats(['Defensemen points', 'Power-play goals', 'Game-winning goals', 'Games started', 'Losses', 'Overtime losses', 'Goals against'], true);
+    await setCats(['Defensemen Points', 'Power-Play Goals', 'Game-Winning Goals', 'Games Started', 'Losses', 'Overtime Losses', 'Goals Against'], true);
     const headsRank = await rankHeads('Player Rankings');
     for (const x of ['DEF', 'PPG', 'GWG', 'GS', 'L', 'OTL', 'GA', 'SO']) if (!headsRank.includes(x)) fail(`Player Rankings lacks a selected category column ${x}: ${headsRank.join(',')}`);
     // D points are a defenseman's points; forwards count 0.
     const defAt = headsRank.indexOf('DEF') - 1;
-    const metaDef = await page.locator('.rank-table tbody:not(.pinned-rows) tr').evaluateAll((trs, c) => trs.filter((tr) => tr.querySelector('.ev-meta') && !/^G ·/.test(tr.querySelector('.ev-meta').textContent)).slice(0, 60).map((tr) => [tr.querySelector('.ev-meta').textContent.split(' · ')[0], tr.querySelectorAll('td')[c].textContent]), defAt);
+    const metaDef = await page.locator('.rank-table tbody:not(.pinned-rows) tr').evaluateAll((trs, c) => trs.filter((tr) => tr.querySelector('.ev-meta') && !/ · G( \[|$)/.test(tr.querySelector('.ev-meta').textContent)).slice(0, 60).map((tr) => [tr.querySelector('.ev-meta').textContent.split(' · ')[1].replace(/ \[\w+\]$/, ''), tr.querySelectorAll('td')[c].textContent]), defAt);
     if (!metaDef.some(([pos, v]) => pos === 'D' && parseFloat(v) > 0)) fail('no defenseman has D points in Player Rankings');
     if (metaDef.some(([pos, v]) => pos !== 'D' && parseFloat(v) !== 0)) fail('a forward has D points');
-    const headsMine = await rankHeads('My Players');
-    for (const x of ['DEF', 'PPG', 'GWG']) if (!headsMine.includes(x)) fail(`My Players lacks a selected category column ${x}`);
-    await setCats(['Defensemen points', 'Power-play goals', 'Game-winning goals', 'Games started', 'Losses', 'Overtime losses', 'Goals against'], false);
-    for (const tab of ['Player Rankings', 'My Players']) {
+    await setCats(['Defensemen Points', 'Power-Play Goals', 'Game-Winning Goals', 'Games Started', 'Losses', 'Overtime Losses', 'Goals Against'], false);
+    for (const tab of ['Player Rankings']) {
       const h1 = await rankHeads(tab);
       if (['DEF', 'PPG', 'GWG', 'GS', 'L', 'OTL', 'GA'].some((x) => h1.includes(x))) fail(`${tab}: an unselected category is still shown after unselecting: ${h1.join(',')}`);
     }
-    console.log('scoring categories OK: D points, PPG, GWG and the goalie GS / L / OTL / GA columns follow League Settings on Player Rankings and My Players; unselected ones are not shown; forwards count 0 D points');
+    console.log('scoring categories OK: D points, PPG, GWG and the goalie GS / L / OTL / GA columns follow League Settings on Player Rankings; unselected ones are not shown; forwards count 0 D points');
   }
 
   // Stats / Player Rater snapshot ids (2026-12-01): the Stats Normalizer compares the two files' snapshot ids. On a mismatch it fetches both again once; if they still
@@ -3161,6 +4253,7 @@ try {
     const ID_B = '20261201T121112Z-0b1c2d3e';
     const scenario = async (label, raterIds, expectResearch, expectCalls) => {
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      forcedMismatch.add(ctx);
       const calls = { stats: 0, rater: 0 };
       await ctx.route(/\/data\/skater-stats\.json/, async (route) => {
         calls.stats++;
@@ -3193,6 +4286,141 @@ try {
     await scenario('same ids', [ID_A], true, 1);
     await scenario('different ids once, then equal', [ID_B, ID_A], true, 2);
     await scenario('different ids that persist', [ID_B], false, 2);
+    // The refetch keeps the Player Rankings view (2026-12-27): open a completed season, sort Goals, choose Scoring, switch to the current season, Show More, and only then let a rater
+    // of another snapshot arrive. The sort, the group, the rows shown and the order of the rows must be the same after both files were fetched again, and back in the completed season.
+    for (const dir of ['descending', 'ascending']) {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      forcedMismatch.add(ctx);
+      const calls = { stats: 0, rater: 0 };
+      let release;
+      const held = new Promise((r) => (release = r));
+      const inject = (name, idOf) => ctx.route(new RegExp(`/data/${name}\\.json`), async (route) => {
+        const n = calls[name === 'skater-stats' ? 'stats' : 'rater']++;
+        const res = await route.fetch();
+        const body = await res.json();
+        if (name === 'player-rater' && n === 0) await held;
+        await route.fulfill({ response: res, json: { ...body, snapshotId: idOf(n) } });
+      });
+      await inject('skater-stats', () => ID_A);
+      await inject('player-rater', (n) => (n === 0 ? ID_B : ID_A));
+      const pg = await ctx.newPage();
+      await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
+      const season = pg.locator('#season-select');
+      const showFilters = async () => { if (!(await season.isVisible())) await openFilters(pg); };
+      await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
+      await showFilters();
+      const current = await season.inputValue();
+      const prior = (await season.locator('option').evaluateAll((os) => os.map((o) => o.value))).filter((v) => /^\d{8}$/.test(v) && v !== current)[0];
+      const view = () => pg.evaluate(() => {
+        const table = [...document.querySelectorAll('.sh-scroll > table')][0];
+        if (!table) return { sort: 'no table', rows: 0, goals: [] };
+        const text = (e) => e.textContent.replace(/[↓↑\s]/g, '');
+        const heads = [...table.querySelectorAll('thead th')];
+        const at = heads.findIndex((h) => text(h) === 'G');
+        const rows = [...table.querySelectorAll('tbody:not(.pinned-rows) tr')];
+        return {
+          sort: heads.filter((h) => h.getAttribute('aria-sort')).map((h) => `${text(h)}:${h.getAttribute('aria-sort')}`).join('|'),
+          group: document.querySelector('.segmented[aria-label="Stat group"] button[aria-pressed="true"]')?.textContent,
+          rows: rows.length,
+          // The last number of the cell: the actual goals (the normalized value is above them), which the default Sort by ranks on.
+          goals: rows.map((r) => Number.parseFloat((r.children[at]?.innerText ?? '').trim().split(/\s+/).at(-1))).filter(Number.isFinite),
+        };
+      });
+      const check = async (when, rows) => {
+        const v = await view();
+        const ordered = v.goals.length > 20 && v.goals.every((g, i) => i === 0 || (dir === 'descending' ? g <= v.goals[i - 1] : g >= v.goals[i - 1]));
+        if (v.sort !== `G:${dir}` || v.group !== 'Scoring' || (rows && v.rows !== rows) || !ordered)
+          fail(`snapshot mismatch view (${dir}), ${when}: sort ${v.sort}, group ${v.group}, ${v.rows} rows${rows ? ` (expected ${rows})` : ''}, goals ${ordered ? 'in order' : `out of order: ${v.goals.slice(0, 12)}`}`);
+        return v.rows;
+      };
+      const switchTo = async (s) => {
+        await showFilters();
+        await season.selectOption(s);
+        await pg.waitForFunction((want) => document.querySelector('#season-select')?.value === want && !document.querySelector('.empty') && document.querySelectorAll('.sh-scroll > table tbody tr').length > 20, s, { timeout: 30_000 });
+      };
+      await switchTo(prior);
+      // A new page load on the completed season (the choice is saved): the current season's Player Rater has not been asked for yet.
+      if (calls.rater !== 1) fail(`snapshot mismatch view: expected one rater request before the reload, saw ${calls.rater}`);
+      calls.stats = 0;
+      calls.rater = 0;
+      await pg.reload({ waitUntil: 'domcontentloaded' });
+      await pg.locator('.rank-table tbody tr').first().waitFor({ timeout: 30_000 });
+      await pg.locator('.segmented[aria-label="Stat group"]').getByRole('button', { name: 'Scoring', exact: true }).click();
+      const goals = pg.locator('.eval-table thead th.sortable', { hasText: /^\s*G\s*$/ }).first();
+      await goals.click();
+      if (dir === 'ascending') await goals.click();
+      await check('completed season');
+      await switchTo(current);
+      await pg.getByRole('button', { name: /^Show \d+ More$/ }).first().click();
+      const shown = await check('current season, before the mismatch');
+      if (shown <= 50) fail(`snapshot mismatch view: Show More did not add rows (${shown})`);
+      const warned = pg.waitForEvent('console', { predicate: (m) => m.text().includes('carry different snapshot ids'), timeout: 30_000 });
+      release();
+      await warned;
+      await pg.waitForFunction(() => !document.querySelector('.empty') && document.querySelectorAll('.sh-scroll > table tbody tr').length > 20, null, { timeout: 30_000 });
+      await pg.waitForTimeout(500);
+      if (calls.stats !== 2 || calls.rater !== 2) fail(`snapshot mismatch view: expected both files twice, saw stats ${calls.stats}, rater ${calls.rater}`);
+      await check('after both files were fetched again', shown);
+      await switchTo(prior);
+      await check('back in the completed season', 50);
+      await ctx.close();
+    }
+    console.log('snapshot mismatch view OK: Goals sort (both directions), Scoring group, Show More and the row order survive the refetch of both files, and the change back to a completed season');
+    // Rows shown (owner decision 2026-12-27): 50 at first, 50 more a click, kept when leaving the page and coming back, 50 again after a season change (both ways) or a refresh.
+    for (const w of [1280, 390]) {
+      const ctx = await browser.newContext({ viewport: { width: w, height: 900 }, hasTouch: w < 600, isMobile: w < 600 });
+      const pg = await ctx.newPage();
+      await pg.goto(`${base}#player-rankings`, { waitUntil: 'domcontentloaded' });
+      const names = () => pg.evaluate(() => [...document.querySelectorAll('.sh-scroll > table tbody:not(.pinned-rows) tr')].map((r) => r.querySelector('.ev-name')?.textContent));
+      const more = pg.getByRole('button', { name: /^Show \d+ More$/ });
+      const ready = () => pg.waitForFunction(() => !document.querySelector('.empty') && document.querySelectorAll('.sh-scroll > table tbody tr').length >= 50, null, { timeout: 30_000 });
+      const expectRows = async (n, when) => {
+        await ready();
+        await pg.waitForTimeout(400);
+        const got = await names();
+        if (got.length !== n || new Set(got).size < n - 5) fail(`rows shown at ${w}px, ${when}: ${got.length} rows (${new Set(got).size} names), expected ${n}`);
+        // The page ends with its footer: the hidden width-measuring copy (`.sh-cap`) is taller than 50 rows and once left some 750px of blank page to scroll into (2026-12-30).
+        const blank = await pg.evaluate(() => Math.round(document.documentElement.scrollHeight - (document.querySelector('footer').getBoundingClientRect().bottom + scrollY)));
+        if (blank > 40) fail(`rankings page at ${w}px, ${when}: ${blank}px of blank page below the footer`);
+        return got;
+      };
+      await ready();
+      await pg.waitForTimeout(1500); // the ratings, which decide the first order
+      await pg.locator('.sh-cap').waitFor({ state: 'attached', timeout: 10_000 }); // so the check for blank page below the footer sees it
+      const first = await expectRows(50, 'first load');
+      await more.click();
+      const second = await expectRows(100, 'after one click');
+      if (second.slice(0, 50).join() !== first.join()) fail(`rows shown at ${w}px: Show 50 More replaced or moved the first 50`);
+      await more.click();
+      const third = await expectRows(150, 'after two clicks');
+      await pg.getByRole('button', { name: 'Trade Lab', exact: true }).click();
+      await pg.locator('.sh-scroll > table').first().waitFor({ state: 'detached', timeout: 10_000 });
+      await pg.getByRole('button', { name: 'Stats Normalizer', exact: true }).click();
+      if ((await expectRows(150, 'after leaving and coming back')).join() !== third.join()) fail(`rows shown at ${w}px: the list differs after coming back`);
+      const season = pg.locator('#season-select');
+      if (!(await season.isVisible())) await openFilters(pg);
+      const current = await season.inputValue();
+      const prior = (await season.locator('option').evaluateAll((os) => os.map((o) => o.value))).filter((v) => /^\d{8}$/.test(v) && v !== current)[0];
+      for (const s of [prior, current]) {
+        if (!(await season.isVisible())) await openFilters(pg);
+        await season.selectOption(s);
+        await expectRows(50, `after changing the season to ${s}`);
+        await more.click();
+        await expectRows(100, `Show 50 More in ${s}`);
+      }
+      await pg.reload({ waitUntil: 'domcontentloaded' });
+      await expectRows(50, 'after a refresh');
+      for (let i = 0, n = 50; await more.count(); i++) {
+        const adds = Number(/\d+/.exec(await more.innerText())[0]);
+        await more.click();
+        await pg.waitForTimeout(60);
+        const got = (await names()).length;
+        if (got !== n + adds || i > 40) fail(`rows shown at ${w}px: "Show ${adds} More" took ${n} rows to ${got}`);
+        n = got;
+      }
+      await ctx.close();
+    }
+    console.log('rankings rows shown OK: 50, 50 more a click to the end of the list, kept after visiting another page, 50 again after a season change (both ways) and a refresh, at 1280 and 390px');
     // My Roster never needs the stats: it loads the Player Rater alone, whatever the ids are.
     {
       const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -3236,10 +4464,20 @@ try {
             const expected = width <= 600 ? want : 1;
             if (r.lines !== expected || r.breaks) fail(`${label} at ${width}px (${mode}): "${text}" is on ${r.lines} line(s) (broken inside a word: ${r.breaks}), expected ${expected}`);
           }
-          // Headings are centered on phones (2026-12-07), the data cells keep their alignment, and desktop headings keep theirs.
-          const al = await pg.evaluate(() => ({ head: [...document.querySelectorAll('table.team-table:not(.sh-strip) thead th')].map((h) => getComputedStyle(h).textAlign), data: [...new Set([...document.querySelectorAll('table.team-table:not(.sh-strip) tbody tr:first-child td')].map((h) => getComputedStyle(h).textAlign))].join() }));
-          if (width <= 600 ? al.head.some((a) => a !== 'center') : al.head[0] !== 'right' || al.head[1] !== 'left' || al.head.slice(2).some((a) => a !== 'right')) fail(`${label} at ${width}px (${mode}): heading alignment ${al.head}`);
-          if (al.data !== 'right,left') fail(`${label} at ${width}px (${mode}): data cell alignment changed (${al.data})`);
+          // Alignment (2026-12-22): on phones every heading is centered and the count cells are centered under them (the # cell stays right, the Team cell left). On desktop the Team heading is left, the
+          // Round and Light-Night headings and cells are centered (so the values sit under their headings), and the other count columns keep a right-aligned heading over right-aligned cells.
+          const al = await pg.evaluate(() => ({ head: [...document.querySelectorAll('table.team-table:not(.sh-strip) thead th')].map((h) => [getComputedStyle(h).textAlign, h.textContent.replace(/\s+/g, ' ').trim()]), body: [...document.querySelectorAll('table.team-table:not(.sh-strip) tbody tr:first-child td')].map((h) => getComputedStyle(h).textAlign) }));
+          const plain = (t) => t === 'Games' || t === 'Total' || t === 'Your Players' || t === '#' || t === 'Team';
+          if (width <= 600) {
+            if (al.head.some(([a]) => a !== 'center')) fail(`${label} at ${width}px (${mode}): heading alignment changed (${al.head.map((h) => h[0]).join()})`);
+            if (al.body[0] !== 'right' || al.body[1] !== 'left' || al.body.slice(2).some((a) => a !== 'center')) fail(`${label} at ${width}px (${mode}): data cells are not centered under the centered headings (${al.body.join()})`);
+          } else {
+            if (al.head[0][0] !== 'right' || al.head[1][0] !== 'left' || al.body[0] !== 'right' || al.body[1] !== 'left') fail(`${label} at ${width}px (${mode}): # / Team alignment changed (${al.head.map((h) => h[0]).join()} / ${al.body.join()})`);
+            al.head.slice(2).forEach(([a, t], k) => {
+              const want = plain(t) ? 'right' : 'center'; // every non-count heading here is a Round or the Light-Night Games column
+              if (a !== want || al.body[k + 2] !== want) fail(`${label} at ${width}px (${mode}): "${t}" heading is ${a} and its cells ${al.body[k + 2]}, expected both ${want}`);
+            });
+          }
           const ov = await pg.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
           if (ov > 0) {
             const off = await pg.evaluate(() => [...document.querySelectorAll('body *')].filter((e) => e.getBoundingClientRect().right > document.documentElement.clientWidth + 0.5).slice(0, 8).map((e) => `${e.tagName}.${String(e.className).slice(0, 30)}:${Math.round(e.getBoundingClientRect().right)}`));
@@ -3256,11 +4494,18 @@ try {
         await pg.locator('.periodbar [aria-label="Date range"] button', { hasText: names[0] }).click();
         await pg.waitForTimeout(250);
         await check(`${names[0]} alone`, [light]);
+        if (await pg.locator('table.team-table:not(.sh-strip) thead th', { hasText: 'Full Playoffs' }).count()) fail(`${names[0]} alone at ${width}px: the Full Playoffs column is shown for a single round`);
         await modeBtn('Custom');
         await pg.getByLabel('Period 1 start date').fill('2027-02-22');
         await pg.getByLabel('Period 1 end date').fill('2027-03-07');
         await pg.waitForTimeout(400);
         await check('Custom', [light]);
+        if (await pg.locator('table.team-table:not(.sh-strip) thead th', { hasText: 'Full Playoffs' }).count()) fail(`Custom period at ${width}px: the Full Playoffs column is shown`);
+        // The Custom period's name and date inputs share one height (2026-12-10): box-sizing, height and line-height are set together, and the phone font size is kept.
+        {
+          const hs = await pg.evaluate(() => ['Period 1 name', 'Period 1 start date', 'Period 1 end date'].map((l) => { const e = document.querySelector(`[aria-label="${l}"]`) ?? [...document.querySelectorAll('.custom-row input')].find((x) => x.getAttribute('aria-label')?.startsWith(l.replace('Period 1', '').trim()) || false); const r = e.getBoundingClientRect(); return [Math.round(r.height * 10) / 10, parseFloat(getComputedStyle(e).fontSize)]; }));
+          if (new Set(hs.map((h) => h[0])).size !== 1) fail(`Custom period inputs differ in height at ${width}px: ${JSON.stringify(hs)}`);
+        }
         await ctx.close();
       }
     }
@@ -3314,7 +4559,7 @@ try {
       .filter((e) => parseFloat(getComputedStyle(e).fontSize) < 16)
       .map((e) => `${e.tagName.toLowerCase()}[${e.getAttribute('aria-label') ?? e.id ?? e.name ?? e.type}] ${getComputedStyle(e).fontSize}`));
     let checked = 0;
-    for (const route of ['rankings', 'grid', 'lineup', 'trades', 'evaluator', 'player-rankings', 'roster', 'league-settings']) {
+    for (const route of ['rankings', 'grid', 'lineup', 'trades', 'player-rankings', 'roster', 'league-settings']) {
       await tp.goto(`${base}#${route}`, { waitUntil: 'domcontentloaded' });
       await tp.reload({ waitUntil: 'domcontentloaded' });
       await tp.waitForTimeout(1500);
@@ -3499,9 +4744,9 @@ try {
   const sortStart = Date.now();
   // Sortable tables (2026-12-04): sorting never widens a table or moves its columns, headers work from the keyboard, and "Show more" survives sorting.
   for (const [w, touch] of [[1280, false], [390, true]]) { // 360px was measured by hand; two viewports keep the deployed smoke test inside its 10-minute job limit
-    const ctx = await browser.newContext({ viewport: { width: w, height: touch ? 780 : 800 }, hasTouch: touch, isMobile: touch, storageState: await context.storageState() }); // the saved roster, so My Players has rows
+    const ctx = await browser.newContext({ viewport: { width: w, height: touch ? 780 : 800 }, hasTouch: touch, isMobile: touch, storageState: await context.storageState() }); // the saved roster, so the roster rows show
     const sp = await ctx.newPage();
-    for (const route of ['player-rankings', 'evaluator', 'rankings', 'grid']) {
+    for (const route of ['player-rankings', 'rankings', 'grid']) {
       await sp.goto(`${base}#${route}`, { waitUntil: 'load' });
       await sp.reload({ waitUntil: 'load' });
       await sp.waitForSelector('.sh-scroll tbody tr', { timeout: 30_000 });
@@ -3565,9 +4810,9 @@ try {
     await sp.keyboard.press('Space');
     await sp.waitForTimeout(300);
     if ((await sp.evaluate(() => document.activeElement?.getAttribute('aria-sort'))) !== 'ascending') fail(`Player Rankings at ${w}px: Space did not reverse the sort`);
-    // "Show more" survives sorting and the Sort by menu; a new Position starts over.
+    // "Show 50 More" survives sorting, the Sort by menu and a new Position (owner decision 2026-12-27).
     const rowCount = () => sp.evaluate(() => document.querySelectorAll('.sh-scroll tbody:not(.pinned-rows) tr').length);
-    const more = sp.getByRole('button', { name: /^Show \d+ more/ });
+    const more = sp.getByRole('button', { name: /^Show \d+ More/ });
     if (await more.count()) {
       await more.click();
       await sp.waitForTimeout(200);
@@ -3575,19 +4820,19 @@ try {
       await sp.locator('.sh-strip th.sortable').nth(3).evaluate((e) => e.click());
       await sp.waitForTimeout(300);
       if ((await rowCount()) !== shown) fail(`Player Rankings at ${w}px: sorting reset the rows shown (${shown} -> ${await rowCount()})`);
-      await sp.getByRole('button', { name: /Sort columns by/ }).click();
+      await sp.getByRole('button', { name: /Sort and Filter by/ }).click();
       await sp.getByRole('menuitemradio').filter({ hasText: /Normalized/ }).first().click();
       await sp.waitForTimeout(400);
       if ((await rowCount()) !== shown) fail(`Player Rankings at ${w}px: the Sort by menu reset the rows shown`);
-      await sp.getByRole('button', { name: 'D', exact: true }).first().click();
+      await onlyPosition(sp, 'D');
       await sp.waitForTimeout(500);
-      if ((await rowCount()) > 50) fail(`Player Rankings at ${w}px: a new Position did not start over at one page`);
+      if ((await rowCount()) !== shown) fail(`Player Rankings at ${w}px: a new Position reset the rows shown (${shown} -> ${await rowCount()})`);
     }
     await ctx.close();
   }
-  console.log(`sortable tables OK: at 1280 and 390px no sort widens a table or grows its scrollable width, columns keep their widths across sorts (My Players, Player Rankings, Team Schedules, Grid), no number is clipped, sort arrows never overflow, headers sort from the keyboard (Enter, Space) with a focus ring and scroll into view, the hidden header copy is not focusable, and the rows shown survive sorting and Sort by (${Math.round((Date.now() - sortStart) / 1000)}s)`);
+  console.log(`sortable tables OK: at 1280 and 390px no sort widens a table or grows its scrollable width, columns keep their widths across sorts (Player Rankings, Team Schedules, Grid), no number is clipped, sort arrows never overflow, headers sort from the keyboard (Enter, Space) with a focus ring and scroll into view, the hidden header copy is not focusable, and the rows shown survive sorting and Sort by (${Math.round((Date.now() - sortStart) / 1000)}s)`);
 
-  // Saved-roster mismatch warnings (2026-12-04): Lineup and Trade Lab (build and results) show the saved roster's league-settings issues with My Roster / League Settings buttons; no other page does.
+  // Saved-roster mismatch warnings (2026-12-04): Lineup and Trade Lab show the saved roster's league-settings issues with My Roster / League Settings buttons; no other page does.
   {
     const mStart = Date.now();
     const saved = await context.storageState();
@@ -3618,16 +4863,21 @@ try {
       const periods = document.querySelector('.plan-views, .sg-panel, .lu')?.getBoundingClientRect();
       return { above: !periods || n.bottom <= periods.top + 1, buttons: [...document.querySelectorAll('.roster-mismatch button')].map((b) => b.textContent), role: document.querySelector('.roster-mismatch').getAttribute('role') };
     });
-    if (!lu.above || lu.buttons.join() !== 'My Roster,League Settings' || lu.role) fail(`Lineup warning is misplaced or lacks its buttons: ${JSON.stringify(lu)}`);
-    await p.locator('.roster-mismatch').getByRole('button', { name: 'My Roster' }).click();
+    if (!lu.above || lu.buttons.join() !== 'My Team,League Settings' || lu.role) fail(`Lineup warning is misplaced or lacks its buttons: ${JSON.stringify(lu)}`);
+    // Nothing is planned with a roster over the limit (2026-12-22): the notice names it and no lineup or games total shows; My Team has the exact warning directly above the player list.
+    if (await p.locator('.plan-views, .sg-panel, .lu, .lu-summary').count()) fail('Games Optimizer plans with a roster over the league limit');
+    if (!/^My Team’s roster doesn’t fit your league settings\. Correct it before continuing\.$/.test(await p.locator('.roster-mismatch b').innerText())) fail('the Lineup warning does not name the roster to correct');
+    await p.locator('.roster-mismatch').getByRole('button', { name: 'My Team' }).click();
     await p.waitForTimeout(500);
-    if (!/#roster$/.test(await p.evaluate(() => location.hash))) fail('the Lineup warning\'s My Roster button did not open My Roster');
+    if (!/#roster$/.test(await p.evaluate(() => location.hash))) fail('the Lineup warning\'s My Team button did not open My Team');
+    const limit = await p.evaluate(() => { const w = [...document.querySelectorAll('.roster-limit')]; return { t: w.map((x) => x.textContent), next: w.at(-1)?.nextElementSibling?.className }; });
+    if (limit.t.join('|') !== 'Roster is over the limit. Drop or move a player to IR.' || limit.next !== 'roster-list') fail(`My Team's limit warning is wrong or not directly above the players: ${JSON.stringify(limit)}`);
     await p.goto(`${base}#lineup`, { waitUntil: 'load' });
     await p.waitForTimeout(1000);
     await p.locator('.roster-mismatch').getByRole('button', { name: 'League Settings' }).click();
     await p.waitForTimeout(500);
     if (!/#league-settings$/.test(await p.evaluate(() => location.hash))) fail('the Lineup warning\'s League Settings button did not open League Settings');
-    // Trade Lab: above the whole page intro (heading, Update Roster and the description); a trade that changes the roster adds only its own lines; results keep the warning
+    // Trade Lab: above the whole page intro (heading, Update Roster and the description); a trade that changes the roster adds only its own lines; it cannot be simulated until the roster fits
     await p.goto(`${base}#trades`, { waitUntil: 'load' });
     await p.waitForTimeout(1500);
     const order = await p.evaluate(() => {
@@ -3640,20 +4890,20 @@ try {
     await p.locator('.search li, [role=option]').first().click();
     await p.waitForTimeout(500);
     const notes = await p.evaluate(() => [...document.querySelectorAll('.notice')].map((n) => ({ t: n.querySelector('b')?.textContent, li: [...n.querySelectorAll('li')].map((x) => x.textContent) })));
-    if (notes.length !== 2 || notes[1].t !== 'This trade changes your roster issues' || !/^With this trade your roster would have \d+ players \(limit \d+\)\.$/.test(notes[1].li[0] ?? '') || notes[1].li.length !== 1) fail(`Trade Lab did not show saved and trade-change warnings: ${JSON.stringify(notes)}`);
+    // A pickup into an over-full roster is refused with the "needs room" notice (2026-12-16; the trade must fit on the regular roster, an IR slot gives no room): the saved warning first, then this one.
+    const roomText = await p.locator('.notice[role=alert]').innerText().catch(() => '');
+    if (notes.length !== 2 || notes[1].t !== 'This trade needs room on your roster' || !/Drop or move (a player|\d+ players) to IR to complete this trade\.\s*$/.test(roomText)) fail(`Trade Lab did not show saved and needs-room warnings: ${JSON.stringify(notes)} ${roomText}`);
     // The trade's own roster warning sits at the top (2026-12-07): below the heading, Update Roster and the description, directly above the Add / Drop boxes (not at the bottom), once.
-    const place = await p.evaluate(() => { const n = [...document.querySelectorAll('.notice')].filter((x) => /This trade changes|proposed roster/.test(x.textContent ?? '')); const r = n[0]?.getBoundingClientRect(); const top = document.querySelector('.tl-top').getBoundingClientRect(), grid = document.querySelector('.tl-build-grid').getBoundingClientRect(); return { count: n.length, belowIntro: r && r.top >= top.bottom - 1, aboveGrid: r && r.bottom <= grid.top + 1 }; });
+    const place = await p.evaluate(() => { const n = [...document.querySelectorAll('.notice')].filter((x) => /This trade changes|proposed roster|needs room on your roster/.test(x.textContent ?? '')); const r = n[0]?.getBoundingClientRect(); const top = document.querySelector('.tl-top').getBoundingClientRect(), grid = document.querySelector('.tl-build-grid').getBoundingClientRect(); return { count: n.length, belowIntro: r && r.top >= top.bottom - 1, aboveGrid: r && r.bottom <= grid.top + 1 }; });
     if (place.count !== 1 || !place.belowIntro || !place.aboveGrid) fail(`Trade Lab's trade warning is not between the page intro and the Add / Drop boxes: ${JSON.stringify(place)}`);
     await p.locator('.tl-drop input[type=checkbox]').first().check();
     await p.waitForTimeout(400);
     const same = await p.evaluate(() => [...document.querySelectorAll('.notice')].map((n) => n.querySelector('b')?.textContent));
-    if (same.length !== 1 || same[0] !== 'Roster doesn’t fit your league settings') fail(`an equal-size trade repeated the saved issue: ${JSON.stringify(same)}`);
-    await p.getByRole('button', { name: 'Simulate Trade' }).click();
-    await p.waitForTimeout(2000);
-    if ((await count(p)) !== 1 || !(await p.locator('.tl-results').count())) fail('Trade Lab results lost the saved-roster warning');
+    if (same.length !== 1 || same[0] !== 'My Team’s roster doesn’t fit your league settings. Correct it before continuing.') fail(`an equal-size trade repeated the saved issue: ${JSON.stringify(same)}`);
+    if (await p.getByRole('button', { name: 'Simulate Trade' }).isEnabled()) fail('Trade Lab can simulate with a roster over the league limit');
     await ctx.close();
     // Not on the other pages
-    for (const hash of ['#rankings', '#grid', '#evaluator', '#player-rankings']) {
+    for (const hash of ['#rankings', '#grid', '#player-rankings']) {
       ({ ctx, p } = await open(true, hash));
       if ((await count(p)) !== 0) fail(`${hash} shows the saved-roster warning`);
       await ctx.close();
@@ -3665,12 +4915,12 @@ try {
     await p.waitForTimeout(1200);
     if ((await p.locator('.notice').count()) !== 0) fail('Trade Lab warns although the roster fits');
     await ctx.close();
-    console.log(`roster mismatch OK: Lineup (above the period cards) and Trade Lab (above the page intro; results too) show the saved-roster warning with My Roster and League Settings buttons that work; a trade adds only its own "With this trade…" lines and an equal-size trade repeats nothing; a fitting roster shows nothing; Schedules, Grid, Stats Normalizer and Player Rankings never show it (${Math.round((Date.now() - mStart) / 1000)}s)`);
+    console.log(`roster mismatch OK: Lineup (above the period cards) and Trade Lab (above the page intro; results too) show the saved-roster warning with My Team and League Settings buttons that work; a trade that would not fit the active roster adds its own "needs room" notice and an equal-size trade repeats nothing; a fitting roster shows nothing; Schedules, Grid, Stats Normalizer and Player Rankings never show it (${Math.round((Date.now() - mStart) / 1000)}s)`);
   }
 
   // Document structure: one hidden H1 per destination, destination-first title, tab/tabpanel relations.
   {
-    const docs = [['rankings', 'Games Optimizer', 'Schedules', true], ['lineup', 'Games Optimizer', 'Lineup', true], ['evaluator', 'Stats Normalizer', 'My Players', true], ['player-rankings', 'Stats Normalizer', 'Player Rankings', true], ['roster', 'Settings', 'My Roster', true], ['trades', 'Trade Lab', 'Trade Lab', false]];
+    const docs = [['rankings', 'Games Optimizer', 'Schedules', true], ['lineup', 'Games Optimizer', 'Lineup', true], ['evaluator', 'Stats Normalizer', 'Player Rankings', false], ['player-rankings', 'Stats Normalizer', 'Player Rankings', false], ['roster', 'Teams', 'Teams', false], ['opponent-teams', 'Teams', 'Teams', false], ['league-settings', 'Settings', 'League Settings', false], ['trades', 'Trade Lab', 'Trade Lab', false]];
     for (const [hash, h1, label, tabbed] of docs) {
       await page.goto(`${base}#${hash}`, { waitUntil: 'load' });
       await page.waitForTimeout(800);
@@ -3690,8 +4940,91 @@ try {
     await page.goto(`${base}#about`, { waitUntil: 'load' });
     await page.waitForTimeout(500);
     if ((await page.title()) !== 'About · Playoff Planner') fail('About title wrong');
-    console.log('document structure OK: one visually hidden H1 per destination (Games Optimizer, Stats Normalizer, Trade Lab, Settings), destination-first titles (About too), tabs carry ids and the selected one controls a labelled tabpanel');
+    console.log('document structure OK: one visually hidden H1 per destination (Games Optimizer, Stats Normalizer, Trade Lab, Teams, Settings), destination-first titles (About too), tabs carry ids and the selected one controls a labelled tabpanel');
   }
+
+  // Saved data is loaded and kept without any "earlier saved data" message (the recovery feature was removed 2026-12-29); and an open saved scenario keeps its production rate through a refresh.
+  {
+    const ids = JSON.parse((await page.evaluate((k) => localStorage.getItem(k), siteKey)) ?? '{}');
+    const roster = [{ playerId: 'nhl-8478402', onIr: false }];
+    const other = [{ playerId: 'nhl-8477492', onIr: false }];
+    const team = (r) => ({ intervals: [], overrides: {}, roster: r });
+    const matchup = { period: { mode: 'custom', round: null, start: '2027-01-04', end: '2027-01-10', name: 'Custom' }, me: { ...team(roster), vacated: [] }, opponent: { ...team(other), name: 'Rivals' } };
+    const rate = { basis: 'days', customDays: 21 };
+    const saved = { version: 1, league: ids.league, scoring: ids.scoring, periods: ids.periods, periodsReviewed: true, selection: 'all', roster, matchup: { ...matchup, scenarioId: 'sc-rate' }, matchupScenarios: { v: 1, items: [{ id: 'sc-rate', name: 'Rate Check', savedAt: '2026-12-26T00:00:00.000Z', matchup, rate }] } };
+    const rateCase = async () => {
+      const c = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      try {
+        const p = await c.newPage();
+        await p.addInitScript(([k, v]) => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem(k, v); sessionStorage.setItem('seeded', '1'); } }, [siteKey, JSON.stringify(saved)]);
+        const bar = p.getByRole('region', { name: 'Saved scenarios' });
+        const stored = async () => { const v = JSON.parse(await p.evaluate((k) => localStorage.getItem(k), siteKey)); return JSON.stringify([v.matchup.rate, v.matchupScenarios.items[0].rate]); };
+        await p.goto(`${base}#matchup`);
+        await bar.waitFor({ timeout: 30_000 });
+        for (const step of ['opened', 'refreshed', 'refreshed again']) {
+          await until(async () => (await stored()) === JSON.stringify([rate, rate]), `production rate of a saved scenario, ${step}: not kept`);
+          await until(async () => /Rate Check\s*Saved/.test(await bar.innerText()), `a saved scenario, ${step}: shows unsaved changes`);
+          await p.reload();
+          await bar.waitFor({ timeout: 30_000 });
+        }
+        // A real edit and Save write the scenario with its own rate, not the default.
+        await p.getByRole('textbox', { name: 'Opponent name' }).fill('Rivals 2');
+        await bar.getByRole('button', { name: 'Save', exact: true }).click();
+        await until(async () => { const v = JSON.parse(await p.evaluate((k) => localStorage.getItem(k), siteKey)).matchupScenarios.items[0]; return v.matchup.opponent.name === 'Rivals 2' && JSON.stringify(v.rate) === JSON.stringify(rate); }, 'saving after a refresh replaced the production rate');
+      } finally {
+        await c.close();
+      }
+    };
+    // What made the recovery message appear: a copy an earlier version kept, or a field this build does not know.
+    const quietCase = async () => {
+      const c = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      try {
+        const p = await c.newPage();
+        await p.addInitScript(([k, v]) => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem(k, v); localStorage.setItem(`${k}:kept:2026-12-29T03:40:00.000Z`, v); sessionStorage.setItem('seeded', '1'); } }, [siteKey, JSON.stringify({ ...saved, teamName: 'Icemen', futureFeature: { enabled: false } })]);
+        for (const visit of ['opened', 'refreshed']) {
+          if (visit === 'opened') await p.goto(`${base}#roster`);
+          else await p.reload();
+          await p.locator('main').getByText('Connor McDavid').first().waitFor({ timeout: 30_000 });
+          if (/saved data|Saving is paused|Download Copy/i.test(await p.locator('body').innerText())) fail(`saved data, ${visit}: a recovery message is shown`);
+          const now = await p.evaluate((k) => [JSON.parse(localStorage.getItem(k)).teamName, localStorage.getItem(`${k}:kept:2026-12-29T03:40:00.000Z`) !== null, Object.keys(localStorage).filter((x) => x.startsWith(`${k}:kept:`)).length], siteKey);
+          if (JSON.stringify(now) !== '["Icemen",true,1]') fail(`saved data, ${visit}: ${JSON.stringify(now)}`);
+        }
+      } finally {
+        await c.close();
+      }
+    };
+    // The app never loses what was saved (safeStore.ts): unreadable data is not written over and the page says so; a field this build does not know survives an edit; an earlier version's save is taken over.
+    const safeCase = async () => {
+      const c = await browser.newContext({ viewport: { width: 390, height: 844 } });
+      try {
+        const p = await c.newPage();
+        const oldKey = siteKey.replace(/2$/, '1');
+        const read = (k) => p.evaluate((x) => localStorage.getItem(x), k);
+        await p.goto(`${base}#league-settings`);
+        const size = p.getByLabel('Roster Size (excluding IR)');
+        const open = async (items) => { await p.evaluate((x) => { localStorage.clear(); for (const [k, v] of x) localStorage.setItem(k, v); }, items); await p.reload(); await size.waitFor({ timeout: 30_000 }); };
+        const save = async (n) => { await size.fill(n); await p.getByRole('button', { name: 'Save League Settings', exact: true }).click(); };
+        const full = JSON.stringify({ ...saved, futureFeature: { enabled: true } });
+        const broken = full.slice(0, -40);
+        await open([[siteKey, broken]]);
+        await p.getByText('Your saved data couldn’t be read. It has not been changed').waitFor({ timeout: 10_000 });
+        if ((await read(siteKey)) !== broken) fail('saved data that cannot be read was written over');
+        await open([[oldKey, full]]);
+        if (await p.getByText('Your saved data couldn’t be read').count()) fail('good saved data is reported as unreadable');
+        await save('19');
+        await until(async () => JSON.parse(await read(siteKey)).league.rosterSize === 19, 'League Settings were not saved');
+        const now = JSON.parse(await read(siteKey));
+        if (now.futureFeature?.enabled !== true || now.matchupScenarios.items.length !== 1 || now.roster.length !== 1) fail('an edit lost saved data it does not concern');
+        if ((await read(oldKey)) !== full) fail('the save of an earlier version was changed');
+      } finally {
+        await c.close();
+      }
+    };
+    await Promise.all([quietCase(), rateCase(), safeCase()]);
+    console.log('saved data OK: loaded and kept through a refresh with no recovery message, no copy made or removed; a saved scenario keeps its production rate through refresh and Save; unreadable data is left alone, unknown data survives an edit, an earlier version’s save is taken over');
+  }
+
+  await checkFullRoster(browser, base, siteKey, fail);
 
   // Report GA4 page views for the initial load plus tab switches.
   // gtag keeps a connection busy, so wait for 'load' rather than network idle.
@@ -3712,5 +5045,7 @@ try {
 } finally {
   await browser.close();
 }
+if (dialogs.length) fail(`the browser’s own pop-up was used: ${dialogs.join(' | ')}`);
 if (errors.length) fail(`browser errors:\n${errors.join('\n')}`);
+console.log(`snapshot mismatches outside the forced scenarios: ${snapshotMismatches.length ? `${snapshotMismatches.length}\n  ${snapshotMismatches.join('\n  ')}` : 'none'}`);
 console.log(`PASS ${base}`);

@@ -31,6 +31,8 @@ export interface Game {
   date: ISODate;
   home: TeamId;
   away: TeamId;
+  /** The scheduled start as the NHL publishes it: a UTC instant like "2026-10-08T23:00:00Z". Optional (2026-12-22): older snapshots and games the feed gave no time for have none, and then NO start time is shown or inferred. */
+  start?: string;
 }
 
 /** A period of time a player belongs to a given NHL team (inclusive bounds). */
@@ -57,8 +59,11 @@ export interface Player {
   eligibilitySource: 'espn' | 'nhl' | 'user';
   /** Set only when the user's League Settings override replaced `positions` (2026-12-02): the data source's own positions, which Reset restores. Never in published data. */
   defaultPositions?: Position[];
-  /** Injury flag from the data source, if any (e.g. "IR", "OUT"). */
+  /** The player's EFFECTIVE injury status (an ESPN value such as DAY_TO_DAY, OUT, INJURY_RESERVE, SUSPENSION); absent: healthy. ESPN's report, or the user's manual status where `injurySource` is 'manual'. */
   injuryStatus?: string;
+  /** Set only when the user's manual status replaced ESPN's (2026-12-15): `injuryStatus` is then the user's, and `reportedInjuryStatus` is what ESPN reports (absent: healthy). Never in published data. */
+  injurySource?: 'manual';
+  reportedInjuryStatus?: string;
   nhlId?: number;
   espnId?: number;
 }
